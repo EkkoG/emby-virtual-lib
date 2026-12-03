@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -73,7 +74,7 @@ var (
 	hookLatestRe      = regexp.MustCompile(`/Users/[^/]+/Items/Latest$`)
 	hookDetailsRe     = regexp.MustCompile(`/Users/[^/]+/Items$`)
 	hookDetailIntroRe = regexp.MustCompile(`/Users/[^/]+/Items/\d+$`)
-	hookImageRe       = regexp.MustCompile(`/Items/\d+/Images/(P|p)rimary$`)
+	hookImageRe       = regexp.MustCompile(`/Items/(\d+)/Images/[Pp]rimary$`)
 )
 
 type ResponseHook struct {
@@ -120,23 +121,26 @@ func HashNameToID(name string) string {
 // 获取 userId
 func getUserId(req *http.Request) string {
 	path := req.URL.Path
-	parts := strings.Split(path, "/")
-	userId := ""
-	if parts[1] == "emby" {
-		if len(parts) > 3 {
-			userId = parts[3]
-		}
-	} else {
-		if len(parts) > 2 {
-			userId = parts[2]
-		}
+	start := strings.LastIndex(path, "/Users/")
+	if start < 0 {
+		return ""
 	}
-	return userId
+	userID, _, _ := strings.Cut(path[start+len("/Users/"):], "/")
+	return userID
 }
 
 // 拼接 Emby API URL
 func embyURL(path string, userId string) string {
-	return config.EmbyServer + strings.Replace(path, "{userId}", userId, 1)
+	return strings.TrimRight(config.EmbyServer, "/") + strings.Replace(path, "{userId}", url.PathEscape(userId), 1)
+}
+
+type upstreamStatusError struct {
+	status     int
+	challenges []string
+}
+
+func (e *upstreamStatusError) Error() string {
+	return fmt.Sprintf("upstream returned HTTP %d", e.status)
 }
 
 // 通用 GET 请求并解析 JSON
@@ -168,11 +172,18 @@ func doGetJSON(
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+		return nil, &upstreamStatusError{
+			status: resp.StatusCode, challenges: resp.Header.Values("WWW-Authenticate"),
+		}
 	}
 	var data map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+	decoder := json.NewDecoder(resp.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&data); err != nil {
 		return nil, err
+	}
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, errors.New("invalid trailing bytes in upstream JSON")
 	}
 	return data, nil
 }
@@ -186,7 +197,7 @@ func setXEmbyParams(query, originalQuery url.Values, headers http.Header, origin
 	}
 	xEmbyKeys := []string{"X-Emby-Client", "X-Emby-Device-Name", "X-Emby-Device-Id", "X-Emby-Client-Version", "X-Emby-Token", "X-Emby-Language", "X-Emby-Authorization"}
 	for _, key := range xEmbyKeys {
-		val := originalQuery.Get(key)
+		val := queryValue(originalQuery, key)
 		if val != "" {
 			query.Set(key, val)
 		}
@@ -195,6 +206,21 @@ func setXEmbyParams(query, originalQuery url.Values, headers http.Header, origin
 			headers.Set(key, headerVal)
 		}
 	}
+	if authorization := originalHeaders.Get("Authorization"); authorization != "" {
+		headers.Set("Authorization", authorization)
+	}
+}
+
+func queryValue(query url.Values, key string) string {
+	if value, ok := query[key]; ok && len(value) > 0 {
+		return value[0]
+	}
+	for name, values := range query {
+		if strings.EqualFold(name, key) && len(values) > 0 {
+			return values[0]
+		}
+	}
+	return ""
 }
 
 func getAllCollections(boxId string, orignalReq *http.Request) []map[string]interface{} {
@@ -301,88 +327,78 @@ func getCollectionDataWithApi(lib Library, apiKey string) map[string]interface{}
 	return data
 }
 
-// getItems 增加 type 参数，自动根据 id 字段选择参数名
-func getItems(lib Library, orignalReq *http.Request, extQuery url.Values) map[string]interface{} {
-	orignalQuery := orignalReq.URL.Query()
-	query := url.Values{} // 避免污染原始 query
+// The virtual collection supplies the scope. The client still controls the list query.
+var virtualItemQueryParams = []string{
+	"StartIndex", "Limit", "Fields", "Filters", "Recursive", "SearchTerm", "SortBy", "SortOrder",
+	"IncludeItemTypes", "ExcludeItemTypes", "MediaTypes", "Ids", "ExcludeItemIds", "AnyProviderIdEquals",
+	"TagIds", "GenreIds", "StudioIds", "PersonIds", "Years", "IsFolder", "IsPlayed", "IsFavorite",
+	"EnableImages", "ImageTypeLimit", "EnableImageTypes", "EnableUserData", "EnableTotalRecordCount",
+	"GroupItemsIntoCollections",
+}
 
-	if lib.GetParamKey() != "" && lib.ResourceID != "" {
-		query.Set(lib.GetParamKey(), lib.ResourceID)
-	}
-	log.Debug("getItems query ", query)
-	log.Debug("getItems orignalReq header ", orignalReq.Header)
-	log.Debug("getItems orignalReq url ", orignalReq.URL)
-	log.Debug("getItems orignalReq url path ", orignalReq.URL.Path)
-	log.Debug("getItems orignalReq url query ", orignalReq.URL.Query())
-	log.Debug("getItems extQuery ", extQuery)
-
-	// 为了过滤掉非电影、电视剧、视频、游戏、音乐专辑、剧集的资源，比如合集、播放列表等，主要是以原生流派为数据源时会出现
-	query.Set("IncludeItemTypes", "Movie,Series,Video,Game,MusicAlbum,Episode")
-	query.Set("ImageTypeLimit", orignalQuery.Get("ImageTypeLimit"))
-	query.Set("Fields", orignalQuery.Get("Fields"))
-	query.Set("EnableTotalRecordCount", orignalQuery.Get("EnableTotalRecordCount"))
-	for _, key := range []string{"StartIndex", "Limit"} {
-		if values, ok := orignalQuery[key]; ok {
-			query[key] = append([]string(nil), values...)
+func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[string]interface{}, error) {
+	originalQuery := originalReq.URL.Query()
+	query := url.Values{}
+	for _, key := range virtualItemQueryParams {
+		if value := queryValue(originalQuery, key); value != "" {
+			query.Set(key, value)
 		}
 	}
-	if orignalQuery.Get("Filters") != "" {
-		query.Set("Filters", orignalQuery.Get("Filters"))
+	if query.Get("IncludeItemTypes") == "" {
+		query.Set("IncludeItemTypes", "Movie,Series,Video,Game,MusicAlbum,Episode")
 	}
-	if lib.NeedRecursive() {
+	if lib.NeedRecursive() && !query.Has("Recursive") {
 		query.Set("Recursive", "true")
 	}
-	if extQuery != nil {
-		for k, v := range extQuery {
-			query.Set(k, v[0])
+	for key, values := range defaults {
+		if !query.Has(key) {
+			query[key] = values
 		}
+	}
+	if key := lib.GetParamKey(); key != "" && lib.ResourceID != "" {
+		query.Set(key, lib.ResourceID)
 	} else {
-		query.Set("SortBy", orignalQuery.Get("SortBy"))
-		query.Set("SortOrder", orignalQuery.Get("SortOrder"))
+		return nil, errors.New("virtual library has no upstream resource")
 	}
 
-	headers := http.Header{}
-	setXEmbyParams(query, orignalReq.URL.Query(), headers, orignalReq.Header)
-	log.Debug("getItems query after setXEmbyParams ", query)
-
-	headers.Set("Accept-Language", orignalReq.Header.Get("Accept-Language"))
-	headers.Set("User-Agent", orignalReq.Header.Get("User-Agent"))
-	headers.Set("accept", "application/json")
-
-	cookies := orignalReq.Cookies()
-
-	userId := getUserId(orignalReq)
-	url := embyURL("/emby/Users/{userId}/Items", userId)
-	data, err := doGetJSON(url, query, headers, cookies)
+	headers := http.Header{"Accept": {"application/json"}}
+	setXEmbyParams(query, originalQuery, headers, originalReq.Header)
+	for _, key := range []string{"Accept-Language", "User-Agent"} {
+		if value := originalReq.Header.Get(key); value != "" {
+			headers.Set(key, value)
+		}
+	}
+	endpoint := embyURL("/emby/Users/{userId}/Items", getUserId(originalReq))
+	data, err := doGetJSON(endpoint, query, headers, originalReq.Cookies())
 	if err != nil {
-		return nil
+		var status *upstreamStatusError
+		if errors.As(err, &status) {
+			return nil, status
+		}
+		// A transport error can include the upstream URL and its API key.
+		return nil, errors.New("failed to fetch virtual library items")
 	}
-	log.Debug("getCollectionData data count", len(data["Items"].([]interface{})))
-	return data
+	items, ok := data["Items"].([]interface{})
+	if !ok {
+		return nil, errors.New("invalid virtual library item list")
+	}
+	for _, item := range items {
+		if _, ok := item.(map[string]interface{}); !ok {
+			return nil, errors.New("invalid item in virtual library list")
+		}
+	}
+	return data, nil
 }
 
 func hookImage(resp *http.Response) error {
-	log.Debug("hookImage")
-	// get tag
-	tag := resp.Request.URL.Query().Get("tag")
-	if tag == "" {
-		tag = resp.Request.URL.Query().Get("Tag")
-	}
-	if tag == "" {
-		components := strings.Split(resp.Request.URL.Path, "/")
-		// http://192.168.33.120:8096/Items/2122802865/Images/Primary
-		tag = components[2]
-	}
-	log.Debug("hookImage tag ", tag)
-	if tag == "" {
+	match := hookImageRe.FindStringSubmatch(resp.Request.URL.Path)
+	if match == nil {
 		return nil
 	}
-	lib, ok := libraryMap[tag]
+	lib, ok := libraryMap[match[1]]
 	if !ok {
-		log.Warn("hookImage tag not found ", tag)
 		return nil
 	}
-	log.Debug("hookImage tag", tag)
 	var image []byte
 	if lib.Image != "" {
 		userImage, err := os.ReadFile(lib.Image)
@@ -411,24 +427,7 @@ func hookImage(resp *http.Response) error {
 			resp.Header.Set("Cache-Control", generatedCoverCacheControl)
 		}
 	}
-	contentType := http.DetectContentType(image)
-	encoding := resp.Header.Get("Content-Encoding")
-	encodedBody, err := encodeBodyByContentEncoding(image, encoding)
-	if err != nil {
-		return err
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(encodedBody))
-	resp.ContentLength = int64(len(encodedBody))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(encodedBody)))
-	resp.Header.Set("Content-Type", contentType)
-	if encoding == "" {
-		resp.Header.Del("Content-Encoding")
-	} else {
-		resp.Header.Set("Content-Encoding", encoding)
-	}
-	resp.StatusCode = 200
-	resp.Status = "200 OK"
-	return nil
+	return replaceResponse(resp, http.StatusOK, image, http.DetectContentType(image))
 }
 
 func hookDetailIntro(resp *http.Response) error {
@@ -499,111 +498,87 @@ func hookDetailIntro(resp *http.Response) error {
 	if err != nil {
 		return err
 	}
-	encoding := resp.Header.Get("Content-Encoding")
-	encodedBody, err := encodeBodyByContentEncoding(bodyBytes, encoding)
-	if err != nil {
-		return err
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(encodedBody))
-	resp.ContentLength = int64(len(encodedBody))
-	resp.Header.Set("Content-Type", "application/json")
-	resp.Header.Set("Content-Length", strconv.Itoa(len(encodedBody)))
-	if encoding == "" {
-		resp.Header.Del("Content-Encoding")
-	} else {
-		resp.Header.Set("Content-Encoding", encoding)
-	}
-	resp.StatusCode = 200
-	resp.Status = "200 OK"
-	return nil
+	return replaceResponse(resp, http.StatusOK, bodyBytes, "application/json")
 }
 
 func hookDetails(resp *http.Response) error {
 	log.Debug("hookDetails")
-	parentId := resp.Request.URL.Query().Get("ParentId")
+	query, err := url.ParseQuery(resp.Request.URL.RawQuery)
+	if err != nil {
+		return nil
+	}
+	parentId := queryValue(query, "ParentId")
 	lib, ok := libraryMap[parentId]
 	if !ok {
-		// 网易爆米花通过 Users/xxx/Items 获取数据，所以需要特殊处理
-		// 又因很多 API 都通过 Users/xxx/Items + *Id 参数获取数据，所以需要过滤掉这些 API 调用
-		// 遍历 query，如果 key 没有以 Id 结尾，则返回
-		hasId := false
-		for key := range resp.Request.URL.Query() {
-			if strings.HasSuffix(key, "Id") || strings.HasSuffix(key, "Ids") {
-				hasId = true
-				break
-			}
-		}
-		if !hasId {
+		// NetEase Popcorn can request the library home through Items.
+		if isLibraryHomeQuery(query) {
 			return hookViews(resp)
 		}
 		return nil
 	}
-	bodyText := getItems(lib, resp.Request, nil)
-	if bodyText == nil {
-		return fmt.Errorf("failed to fetch virtual library items")
-	}
-	bodyBytes, err := json.Marshal(bodyText)
+	data, err := getItems(lib, resp.Request, nil)
 	if err != nil {
-		return err
+		return handleVirtualItemsError(resp, err)
 	}
-	encoding := resp.Header.Get("Content-Encoding")
-	encodedBody, err := encodeBodyByContentEncoding(bodyBytes, encoding)
-	if err != nil {
-		return err
+	return writeVirtualItems(resp, data)
+}
+
+func isLibraryHomeQuery(query url.Values) bool {
+	for key, values := range query {
+		switch strings.ToLower(key) {
+		case "api_key", "x-emby-token", "x-emby-authorization", "x-emby-client",
+			"x-emby-device-name", "x-emby-device-id", "x-emby-client-version", "x-emby-language",
+			"fields", "enableimages", "enableimagetypes", "imagetypelimit", "enableuserdata",
+			"sortby", "sortorder":
+		case "recursive":
+			if len(values) != 1 || !strings.EqualFold(values[0], "false") {
+				return false
+			}
+		default:
+			return false
+		}
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(encodedBody))
-	resp.ContentLength = int64(len(encodedBody))
-	resp.Header.Set("Content-Type", "application/json")
-	resp.Header.Set("Content-Length", strconv.Itoa(len(encodedBody)))
-	if encoding == "" {
-		resp.Header.Del("Content-Encoding")
-	} else {
-		resp.Header.Set("Content-Encoding", encoding)
-	}
-	return nil
+	return true
 }
 
 func hookLatest(resp *http.Response) error {
-	log.Debug("hookLatest")
-	start := time.Now()
-	parentId := resp.Request.URL.Query().Get("ParentId")
-	lib, ok := libraryMap[parentId]
+	query, err := url.ParseQuery(resp.Request.URL.RawQuery)
+	if err != nil {
+		return nil
+	}
+	lib, ok := libraryMap[queryValue(query, "ParentId")]
 	if !ok {
 		return nil
 	}
-	query := url.Values{}
-	query.Set("SortBy", "DateLastContentAdded,DateCreated,SortName")
-	query.Set("SortOrder", "Descending")
-	query.Set("Limit", resp.Request.URL.Query().Get("Limit"))
-	query.Set("IsPlayed", "false")
-	if lib.NeedRecursive() {
-		query.Set("Recursive", "true")
+	data, err := getItems(lib, resp.Request, url.Values{
+		"SortBy":    {"DateLastContentAdded,DateCreated,SortName"},
+		"SortOrder": {"Descending"},
+		"IsPlayed":  {"false"},
+	})
+	if err != nil {
+		return handleVirtualItemsError(resp, err)
 	}
-	log.Debug("before getCollectionData")
-	getDataStart := time.Now()
-	items := getItems(lib, resp.Request, query)["Items"].([]interface{})
-	log.Debugf("getCollectionData done, cost: %v, items: %d", time.Since(getDataStart), len(items))
-	marshalStart := time.Now()
-	bodyBytes, err := json.Marshal(items)
-	log.Debugf("json.Marshal done, cost: %v", time.Since(marshalStart))
+	return writeVirtualItems(resp, data["Items"])
+}
+
+func writeVirtualItems(resp *http.Response, result interface{}) error {
+	body, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
-	encoding := resp.Header.Get("Content-Encoding")
-	encodedBody, err := encodeBodyByContentEncoding(bodyBytes, encoding)
-	if err != nil {
+	return replaceResponse(resp, http.StatusOK, body, "application/json")
+}
+
+func handleVirtualItemsError(resp *http.Response, err error) error {
+	var status *upstreamStatusError
+	if !errors.As(err, &status) || status.status != http.StatusUnauthorized && status.status != http.StatusForbidden {
 		return err
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(encodedBody))
-	resp.ContentLength = int64(len(encodedBody))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(encodedBody)))
-	if encoding == "" {
-		resp.Header.Del("Content-Encoding")
-	} else {
-		resp.Header.Set("Content-Encoding", encoding)
+	resp.Header.Del("WWW-Authenticate")
+	for _, challenge := range status.challenges {
+		resp.Header.Add("WWW-Authenticate", challenge)
 	}
-	log.Debugf("hookLatest total cost: %v", time.Since(start))
-	return nil
+	return replaceResponse(resp, status.status, []byte(http.StatusText(status.status)), "text/plain; charset=utf-8")
 }
 
 func hookViews(resp *http.Response) error {
@@ -642,120 +617,114 @@ func hookViews(resp *http.Response) error {
 			"Played": false
 		}
 	}`
-	log.Debug("hookViews")
-	var bodyBytes []byte
-	var err error
-	log.Debug("resp.Header.Get(Content-Encoding)", resp.Header.Get("Content-Encoding"))
-	if resp.Header.Get("Content-Encoding") == "br" {
-		br := brotli.NewReader(resp.Body)
-		bodyBytes, err = io.ReadAll(br)
-		resp.Body.Close()
-	} else if resp.Header.Get("Content-Encoding") == "deflate" {
-		df := flate.NewReader(resp.Body)
-		bodyBytes, err = io.ReadAll(df)
-		resp.Body.Close()
-	} else if resp.Header.Get("Content-Encoding") == "gzip" {
-		gz, err := gzip.NewReader(resp.Body)
-		if err != nil {
-			log.Warn("gzip.NewReader error", err)
-		}
-		bodyBytes, err = io.ReadAll(gz)
-		if err != nil {
-			log.Warn("io.ReadAll error", err)
-		}
-		resp.Body.Close()
-	} else {
-		bodyBytes, err = io.ReadAll(resp.Body)
-		resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(config.Library) == 0 && len(config.Hide) == 0 {
+		return nil
 	}
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity", "br", "deflate", "gzip":
+	default:
+		return nil
+	}
+	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
-	var data map[string]interface{}
-	err = json.Unmarshal(bodyBytes, &data)
+	resp.Body.Close()
+	// Keep the original bytes and headers available if this is not a library view.
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	body, err := decodeBodyByContentEncoding(raw, encoding)
 	if err != nil {
-		log.Warn("json.Unmarshal error", err)
-		resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		return nil
 	}
-	items, ok := data["Items"].([]interface{})
-	if !ok {
-		items = []interface{}{}
-	}
-	if len(items) == 0 {
+	var data map[string]json.RawMessage
+	if json.Unmarshal(body, &data) != nil {
 		return nil
 	}
-	typedItems := make([]map[string]interface{}, 0)
+	var items []json.RawMessage
+	if json.Unmarshal(data["Items"], &items) != nil || len(items) == 0 {
+		return nil
+	}
+
+	var serverID string
+	visible := make([]json.RawMessage, 0, len(items))
+	hideAll := slices.Contains(config.Hide, "all")
+	directViews := hookViewsRe.MatchString(resp.Request.URL.Path)
 	for _, item := range items {
-		typedItems = append(typedItems, item.(map[string]interface{}))
+		var view struct {
+			Type           string
+			ServerID       string
+			CollectionType string
+		}
+		if json.Unmarshal(item, &view) != nil {
+			return nil
+		}
+		switch view.Type {
+		case "CollectionFolder", "UserView":
+		case "Channel", "LiveTvChannel":
+			if !directViews {
+				return nil
+			}
+		default:
+			return nil
+		}
+		if serverID == "" {
+			serverID = view.ServerID
+		}
+		if !hideAll && !slices.Contains(config.Hide, view.CollectionType) {
+			visible = append(visible, item)
+		}
 	}
-	serverId := typedItems[0]["ServerId"].(string)
-	log.Debug("Items count ", len(typedItems))
-	// 遍历 config.Library，生成 item
-	var newItems []map[string]interface{}
+	if len(config.Library) > 0 && serverID == "" {
+		return nil
+	}
+	if len(visible) == len(items) && len(config.Library) == 0 {
+		return nil
+	}
+	result := make([]json.RawMessage, 0, len(config.Library)+len(visible))
 	for _, lib := range config.Library {
 		var item map[string]interface{}
-		err := json.Unmarshal([]byte(template), &item)
-		if err != nil {
-			continue
+		if err := json.Unmarshal([]byte(template), &item); err != nil {
+			return err
 		}
+		id := HashNameToID(lib.Name)
 		item["Name"] = lib.Name
 		item["SortName"] = lib.Name
 		item["ForcedSortName"] = lib.Name
-		item["Id"] = HashNameToID(lib.Name)
-		item["ImageTags"] = map[string]string{
-			"Primary": HashNameToID(lib.Name),
+		item["Id"] = id
+		item["ImageTags"] = map[string]string{"Primary": id}
+		item["ServerId"] = serverID
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			return err
 		}
-		item["ServerId"] = serverId
-		newItems = append(newItems, item)
+		result = append(result, encoded)
 	}
-	// 根据配置决定是否合并真实库
-	if len(config.Hide) == 0 {
-		// do nothing
-	} else {
-		if slices.Contains(config.Hide, "all") {
-			typedItems = []map[string]interface{}{}
-		} else {
-			// items = newItems // 只显示虚拟库
-			oldItems := []map[string]interface{}{}
-			for _, item := range typedItems {
-				if len(config.Hide) > 0 {
-					if slices.Contains(config.Hide, item["CollectionType"].(string)) {
-						continue
-					} else {
-						oldItems = append(oldItems, item)
-					}
-				}
-			}
-			typedItems = oldItems
-		}
+	result = append(result, visible...)
+	data["Items"], err = json.Marshal(result)
+	if err != nil {
+		return err
 	}
-	typedItems = append(newItems, typedItems...) // 合并
-	log.Debug("new view items count ", len(typedItems))
-	data["Items"] = typedItems
+	if _, ok := data["TotalRecordCount"]; ok {
+		data["TotalRecordCount"] = json.RawMessage(strconv.Itoa(len(result)))
+	}
 	newBody, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
-	encoding := resp.Header.Get("Content-Encoding")
-	encodedBody, err := encodeBodyByContentEncoding(newBody, encoding)
-	if err != nil {
-		return err
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(encodedBody))
-	resp.ContentLength = int64(len(encodedBody))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(encodedBody)))
-	if encoding == "" {
-		resp.Header.Del("Content-Encoding")
-	} else {
-		resp.Header.Set("Content-Encoding", encoding)
-	}
-
-	return nil
+	return replaceResponse(resp, http.StatusOK, newBody, "application/json")
 }
 
 func modifyResponse(resp *http.Response) error {
+	// A missing virtual ID can yield 404. Other upstream statuses retain their meaning.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return nil
+	}
+	method := resp.Request.Method
 	for _, hook := range responseHooks {
+		if method != http.MethodGet && !(method == http.MethodHead && hook.Pattern == hookImageRe) {
+			continue
+		}
 		if hook.Pattern.MatchString(resp.Request.URL.Path) {
 			log.Debug("matched", resp.Request.URL.Path)
 			log.Debug("hook", hook.Pattern.String())
@@ -766,6 +735,60 @@ func modifyResponse(resp *http.Response) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func decodeBodyByContentEncoding(body []byte, encoding string) ([]byte, error) {
+	input := bytes.NewReader(body)
+	switch encoding {
+	case "gzip":
+		reader, err := gzip.NewReader(input)
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		return io.ReadAll(reader)
+	case "deflate":
+		reader := flate.NewReader(input)
+		defer reader.Close()
+		return io.ReadAll(reader)
+	case "br":
+		return io.ReadAll(brotli.NewReader(input))
+	default:
+		return body, nil
+	}
+}
+
+func replaceResponse(resp *http.Response, status int, body []byte, contentType string) error {
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "gzip", "deflate", "br":
+		var err error
+		body, err = encodeBodyByContentEncoding(body, encoding)
+		if err != nil {
+			return err
+		}
+		resp.Header.Set("Content-Encoding", encoding)
+	default:
+		resp.Header.Del("Content-Encoding")
+	}
+	if resp.Body != nil {
+		resp.Body.Close()
+	}
+	resp.Body = http.NoBody
+	if resp.Request.Method != http.MethodHead {
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	resp.Header.Set("Content-Type", contentType)
+	for _, name := range []string{"ETag", "Last-Modified", "Content-Md5", "Digest", "Content-Digest", "Repr-Digest", "Content-Range", "Accept-Ranges", "Trailer"} {
+		resp.Header.Del(name)
+	}
+	resp.StatusCode = status
+	resp.Status = strconv.Itoa(status) + " " + http.StatusText(status)
+	resp.TransferEncoding = nil
+	resp.Trailer = nil
 	return nil
 }
 
