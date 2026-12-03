@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -28,6 +30,22 @@ func TestVirtualItemsAuthenticationAndPagination(t *testing.T) {
 	resp := &http.Response{Request: req, Header: http.Header{}}
 	if err := hookDetails(resp); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIdsDetailQueryPassesThrough(t *testing.T) {
+	body := `{"Items":[{"Id":"68911","Name":"两京十五日"}]}`
+	req := httptest.NewRequest("GET", "/emby/Users/user/Items?Ids=68911&Limit=1&Fields=ProductionYear,ProviderIds", nil)
+	resp := &http.Response{Request: req, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
+	if err := hookDetails(resp); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, []byte(body)) {
+		t.Fatalf("response body changed: got %s, want %s", got, body)
 	}
 }
 

@@ -528,7 +528,7 @@ func hookDetails(resp *http.Response) error {
 		// 遍历 query，如果 key 没有以 Id 结尾，则返回
 		hasId := false
 		for key := range resp.Request.URL.Query() {
-			if strings.HasSuffix(key, "Id") {
+			if strings.HasSuffix(key, "Id") || strings.HasSuffix(key, "Ids") {
 				hasId = true
 				break
 			}
