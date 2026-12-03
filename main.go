@@ -304,7 +304,7 @@ func ensureCollectionExist(id string, orignalReq *http.Request) bool {
 	return false
 }
 
-func getCollectionDataWithApi(lib Library, apiKey string) map[string]interface{} {
+func getCoverItems(lib Library, apiKey string) ([]map[string]interface{}, error) {
 	query := url.Values{}
 	if lib.GetParamKey() != "" && lib.ResourceID != "" {
 		query.Set(lib.GetParamKey(), lib.ResourceID)
@@ -317,14 +317,29 @@ func getCollectionDataWithApi(lib Library, apiKey string) map[string]interface{}
 	query.Set("EnableTotalRecordCount", "true")
 	query.Set("API_KEY", apiKey)
 
-	url := fmt.Sprintf("%s/emby/Items", config.EmbyServer)
-	headers := http.Header{}
-	headers.Set("accept", "application/json")
-	data, err := doGetJSON(url, query, headers, nil)
+	headers := http.Header{"Accept": {"application/json"}}
+	data, err := doGetJSON(embyURL("/emby/Items", ""), query, headers, nil)
 	if err != nil {
-		return nil
+		var status *upstreamStatusError
+		if errors.As(err, &status) {
+			return nil, fmt.Errorf("fetch cover items: %w", status)
+		}
+		// Transport errors may contain the request URL and its API key.
+		return nil, errors.New("failed to fetch cover items")
 	}
-	return data
+	rawItems, ok := data["Items"].([]interface{})
+	if !ok {
+		return nil, errors.New("invalid cover item list")
+	}
+	items := make([]map[string]interface{}, 0, len(rawItems))
+	for _, rawItem := range rawItems {
+		item, ok := rawItem.(map[string]interface{})
+		if !ok {
+			return nil, errors.New("invalid item in cover list")
+		}
+		items = append(items, item)
+	}
+	return items, nil
 }
 
 // The virtual collection supplies the scope. The client still controls the list query.
@@ -856,14 +871,17 @@ func getImage(lib *Library) error {
 	}
 	log.Debug("cover gen start", lib.Name)
 
-	items := getCollectionDataWithApi(*lib, config.EmbyApiKey)["Items"].([]interface{})
+	items, err := getCoverItems(*lib, config.EmbyApiKey)
+	if err != nil {
+		return err
+	}
 	itemCount := len(items)
 	if itemCount == 0 {
 		log.Debug("no available image", lib.Name)
 		return nil // 没有可用图片
 	}
 
-	var selected []interface{}
+	var selected []map[string]interface{}
 	if itemCount <= 9 {
 		selected = items
 	} else {
@@ -872,8 +890,8 @@ func getImage(lib *Library) error {
 		selected = items[:9]
 	}
 
-	for i, itemRaw := range selected {
-		item := itemRaw.(map[string]interface{})
+	downloaded := false
+	for i, item := range selected {
 		imageTags, ok := item["ImageTags"].(map[string]interface{})
 		if !ok {
 			continue
@@ -891,16 +909,26 @@ func getImage(lib *Library) error {
 		if err != nil {
 			return err
 		}
+		if image.StatusCode != http.StatusOK {
+			image.Body.Close()
+			return fmt.Errorf("download cover image: upstream returned HTTP %d", image.StatusCode)
+		}
 		imageBytes, err := io.ReadAll(image.Body)
 		image.Body.Close()
 		if err != nil {
 			return err
 		}
-		os.MkdirAll(fmt.Sprintf("images/%s", lib.Name), 0755)
+		if err := os.MkdirAll(fmt.Sprintf("images/%s", lib.Name), 0755); err != nil {
+			return err
+		}
 		err = os.WriteFile(fmt.Sprintf("images/%s/%d.jpg", lib.Name, i+1), imageBytes, 0644)
 		if err != nil {
 			return err
 		}
+		downloaded = true
+	}
+	if !downloaded {
+		return nil
 	}
 	// uv run python gen.py
 	// call cmd to gen image
@@ -913,10 +941,9 @@ func getImage(lib *Library) error {
 		return err
 	}
 
-	badgerDB.Update(func(txn *badger.Txn) error {
+	return badgerDB.Update(func(txn *badger.Txn) error {
 		return txn.Set([]byte(lib.Name), []byte("1"))
 	})
-	return err
 }
 
 func main() {
