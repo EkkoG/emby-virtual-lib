@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
 	"os"
 	"os/exec"
+	"sync"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 	log "github.com/sirupsen/logrus"
@@ -17,7 +21,40 @@ var badgerDB *badger.DB
 const (
 	generatedCoverCacheControl = "public, max-age=86400"
 	defaultCoverCacheControl   = "public, max-age=60"
+	coverWorkers               = 2
+	coverJobTimeout            = 2 * time.Minute
 )
+
+var coverImageClient = &http.Client{Timeout: coverRequestTimeout}
+
+func generateCovers(libraries []Library, generate func(*Library) error) {
+	if len(libraries) == 0 {
+		return
+	}
+	start := time.Now()
+	workers := min(coverWorkers, len(libraries))
+	jobs := make(chan Library)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for lib := range jobs {
+				if err := generate(&lib); err != nil {
+					log.Warn("getImage error: ", err)
+				}
+			}
+		}()
+	}
+	for _, lib := range libraries {
+		jobs <- lib
+	}
+	close(jobs)
+	wg.Wait()
+	log.WithFields(log.Fields{
+		"libraries": len(libraries), "workers": workers, "duration_ms": time.Since(start).Milliseconds(),
+	}).Info("cover startup tasks finished")
+}
 
 func hookImage(resp *http.Response) error {
 	match := hookImageRe.FindStringSubmatch(resp.Request.URL.Path)
@@ -87,12 +124,18 @@ func getImage(lib *Library) error {
 		return nil
 	}
 	log.Debug("cover gen start", lib.Name)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), coverJobTimeout)
+	defer cancel()
 
-	items, err := getCoverItems(*lib, config.EmbyApiKey)
+	items, err := getCoverItems(ctx, *lib, config.EmbyApiKey)
 	if err != nil {
 		return err
 	}
 	itemCount := len(items)
+	log.WithFields(log.Fields{
+		"candidates": itemCount, "lookup_ms": time.Since(start).Milliseconds(),
+	}).Debug("cover candidates fetched")
 	if itemCount == 0 {
 		log.Debug("no available image", lib.Name)
 		return nil // 没有可用图片
@@ -107,7 +150,8 @@ func getImage(lib *Library) error {
 		selected = items[:9]
 	}
 
-	downloaded := false
+	downloaded := 0
+	downloadStart := time.Now()
 	for i, item := range selected {
 		imageTags, ok := item["ImageTags"].(map[string]interface{})
 		if !ok {
@@ -122,9 +166,16 @@ func getImage(lib *Library) error {
 			continue
 		}
 		imageUrl := fmt.Sprintf("%s/emby/Items/%s/Images/Primary?maxHeight=600&maxWidth=400&tag=%s&quality=90", config.EmbyServer, itemId, imageId)
-		image, err := http.Get(imageUrl)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageUrl, nil)
 		if err != nil {
-			return err
+			return errors.New("invalid cover image URL")
+		}
+		image, err := coverImageClient.Do(req)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("download cover image: %w", context.DeadlineExceeded)
+			}
+			return errors.New("failed to download cover image")
 		}
 		if image.StatusCode != http.StatusOK {
 			image.Body.Close()
@@ -142,21 +193,27 @@ func getImage(lib *Library) error {
 		if err != nil {
 			return err
 		}
-		downloaded = true
+		downloaded++
 	}
-	if !downloaded {
+	if downloaded == 0 {
 		return nil
 	}
-	// uv run python gen.py
-	// call cmd to gen image
-	cmd := exec.Command("uv", "run", "python", "cover_gen.py", lib.Name)
+	renderStart := time.Now()
+	cmd := exec.CommandContext(ctx, "uv", "run", "python", "cover_gen.py", lib.Name)
 	cmd.Dir = "."
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	err = cmd.Run()
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("render cover: %w", ctx.Err())
+		}
 		return err
 	}
+	log.WithFields(log.Fields{
+		"downloaded": downloaded, "download_ms": renderStart.Sub(downloadStart).Milliseconds(),
+		"render_ms": time.Since(renderStart).Milliseconds(),
+	}).Debug("cover generated")
 
 	return badgerDB.Update(func(txn *badger.Txn) error {
 		return txn.Set([]byte(lib.Name), []byte("1"))

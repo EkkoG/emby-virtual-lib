@@ -4,8 +4,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -43,8 +46,13 @@ func TestCoverGenerationUpstreamFailures(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/emby/Items":
-					if got := r.URL.Query().Get("API_KEY"); got != apiKey {
+					query := r.URL.Query()
+					if got := query.Get("API_KEY"); got != apiKey {
 						t.Error("cover fetch did not use the configured API key")
+					}
+					if query.Get("Limit") != strconv.Itoa(coverCandidateLimit) || query.Get("EnableTotalRecordCount") != "false" ||
+						query.Get("EnableUserData") != "false" || query.Get("EnableImageTypes") != "Primary" {
+						t.Error("cover fetch did not limit candidates and fields")
 					}
 					w.WriteHeader(tc.status)
 					io.WriteString(w, tc.body)
@@ -71,5 +79,42 @@ func TestCoverGenerationUpstreamFailures(t *testing.T) {
 				t.Fatal("cover error exposes the configured key")
 			}
 		})
+	}
+}
+
+func TestCoverStartupLimitsConcurrentJobs(t *testing.T) {
+	var active, processed atomic.Int32
+	started := make(chan struct{}, 5)
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		generateCovers(make([]Library, cap(started)), func(*Library) error {
+			if n := active.Add(1); n > coverWorkers {
+				t.Errorf("active cover jobs = %d, limit = %d", n, coverWorkers)
+			}
+			started <- struct{}{}
+			<-release
+			active.Add(-1)
+			processed.Add(1)
+			return nil
+		})
+	}()
+	t.Cleanup(func() {
+		close(release)
+		<-done
+		if n := processed.Load(); n != int32(cap(started)) {
+			t.Errorf("processed %d cover jobs, want %d", n, cap(started))
+		}
+	})
+	for range coverWorkers {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cover workers did not start")
+		}
+	}
+	if n := active.Load(); n != coverWorkers {
+		t.Errorf("active cover jobs = %d, want %d", n, coverWorkers)
 	}
 }

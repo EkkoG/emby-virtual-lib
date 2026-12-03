@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -207,7 +209,7 @@ func TestVirtualItemsUpstreamFailure(t *testing.T) {
 	if err := hookDetails(&http.Response{Request: req, Header: http.Header{}}); err == nil {
 		t.Fatal("expected upstream failure instead of null response")
 	}
-	_, err := doGetJSON(server.URL, url.Values{}, nil, nil)
+	_, err := doGetJSON(context.Background(), server.URL, url.Values{}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("expected HTTP 503 error, got %v", err)
 	}
@@ -270,6 +272,65 @@ func TestVirtualItemsPreserveQuery(t *testing.T) {
 		if strings.Contains(messages.String(), secret) {
 			t.Fatal("logs contain test credentials")
 		}
+	}
+	for _, field := range []string{"initial_headers_ms=", "lookup_ms=", "rewrite_ms=", "total_headers_ms="} {
+		if !strings.Contains(messages.String(), field) {
+			t.Errorf("missing timing field %q", field)
+		}
+	}
+}
+
+func TestVirtualLookupStopsWhenRequestEnds(t *testing.T) {
+	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection"}
+	testLibraries(t, lib)
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+		want   int
+	}{
+		{"client canceled", true, http.StatusBadGateway},
+		{"upstream deadline", false, http.StatusGatewayTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookupStarted := make(chan struct{})
+			upstreamCanceled := make(chan struct{})
+			proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("ParentId") != "real" {
+					http.NotFound(w, r)
+					return
+				}
+				close(lookupStarted)
+				select {
+				case <-r.Context().Done():
+					close(upstreamCanceled)
+				case <-time.After(virtualLookupTimeout + 4*time.Second):
+					t.Error("second lookup outlived its deadline")
+				}
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				go func() {
+					select {
+					case <-lookupStarted:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+			path := "/emby/Users/user/Items?ParentId=" + HashNameToID(lib.Name) + "&api_key=timing-test-key"
+			req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+			got := httptest.NewRecorder()
+			proxy.ServeHTTP(got, req)
+			if got.Code != tc.want {
+				t.Fatalf("status = %d, want %d", got.Code, tc.want)
+			}
+			select {
+			case <-upstreamCanceled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("second lookup did not cancel the request to Emby")
+			}
+		})
 	}
 }
 

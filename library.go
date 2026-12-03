@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -100,11 +102,7 @@ func hookDetails(resp *http.Response) error {
 		}
 		return nil
 	}
-	data, err := getItems(lib, resp.Request, nil)
-	if err != nil {
-		return handleVirtualItemsError(resp, err)
-	}
-	return writeVirtualItems(resp, data)
+	return respondVirtualItems(resp, lib, false)
 }
 
 func isLibraryHomeQuery(query url.Values) bool {
@@ -134,15 +132,75 @@ func hookLatest(resp *http.Response) error {
 	if !ok {
 		return nil
 	}
-	data, err := getItems(lib, resp.Request, url.Values{
-		"SortBy":    {"DateLastContentAdded,DateCreated,SortName"},
-		"SortOrder": {"Descending"},
-		"IsPlayed":  {"false"},
-	})
-	if err != nil {
-		return handleVirtualItemsError(resp, err)
+	return respondVirtualItems(resp, lib, true)
+}
+
+func respondVirtualItems(resp *http.Response, lib Library, latest bool) error {
+	start := time.Now()
+	fields := log.Fields{"route": "items", "initial_status": resp.StatusCode}
+	firstStart, _ := resp.Request.Context().Value(upstreamStartKey{}).(time.Time)
+	if !firstStart.IsZero() {
+		fields["initial_headers_ms"] = start.Sub(firstStart).Milliseconds()
+	} else {
+		firstStart = start
 	}
-	return writeVirtualItems(resp, data["Items"])
+	var defaults url.Values
+	if latest {
+		fields["route"] = "latest"
+		defaults = url.Values{
+			"SortBy":    {"DateLastContentAdded,DateCreated,SortName"},
+			"SortOrder": {"Descending"},
+			"IsPlayed":  {"false"},
+		}
+	}
+	data, lookupErr := getItems(lib, resp.Request, defaults)
+	rewriteStart := time.Now()
+	fields["lookup_ms"] = rewriteStart.Sub(start).Milliseconds()
+	var err error
+	result := "ok"
+	switch {
+	case lookupErr != nil:
+		err = handleVirtualItemsError(resp, lookupErr)
+		var status *upstreamStatusError
+		switch {
+		case errors.Is(lookupErr, context.DeadlineExceeded):
+			result = "timeout"
+		case errors.Is(lookupErr, context.Canceled):
+			result = "canceled"
+		case errors.As(lookupErr, &status):
+			result = "upstream_status"
+			fields["lookup_status"] = status.status
+		default:
+			result = "lookup_error"
+		}
+	case latest:
+		err = writeVirtualItems(resp, data["Items"])
+	default:
+		err = writeVirtualItems(resp, data)
+	}
+	elapsed := time.Since(firstStart)
+	fields["rewrite_ms"] = time.Since(rewriteStart).Milliseconds()
+	fields["total_headers_ms"] = elapsed.Milliseconds()
+	fields["result"] = result
+	switch {
+	case err == nil:
+		fields["status"] = resp.StatusCode
+		fields["response_bytes"] = resp.ContentLength
+	case result != "canceled":
+		fields["status"] = http.StatusBadGateway
+		if lookupErr == nil {
+			fields["result"] = "rewrite_error"
+		}
+	}
+	entry := log.WithFields(fields)
+	if result == "timeout" {
+		entry.Warn("virtual library response")
+	} else if result != "canceled" && elapsed >= 500*time.Millisecond {
+		entry.Info("slow virtual library response")
+	} else {
+		entry.Debug("virtual library response")
+	}
+	return err
 }
 
 func writeVirtualItems(resp *http.Response, result interface{}) error {
@@ -154,6 +212,9 @@ func writeVirtualItems(resp *http.Response, result interface{}) error {
 }
 
 func handleVirtualItemsError(resp *http.Response, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return replaceResponse(resp, http.StatusGatewayTimeout, []byte(http.StatusText(http.StatusGatewayTimeout)), "text/plain; charset=utf-8")
+	}
 	var status *upstreamStatusError
 	if !errors.As(err, &status) || status.status != http.StatusUnauthorized && status.status != http.StatusForbidden {
 		return err

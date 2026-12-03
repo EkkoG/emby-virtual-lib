@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -39,6 +40,8 @@ var responseHooks = []ResponseHook{
 	{hookImageRe, hookImage},
 }
 
+type upstreamStartKey struct{}
+
 func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
@@ -47,6 +50,11 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
 		req.Host = target.Host
+		if req.Method == http.MethodGet && (hookLatestRe.MatchString(req.URL.Path) || hookDetailsRe.MatchString(req.URL.Path)) {
+			if _, ok := libraryMap[queryValue(req.URL.Query(), "ParentId")]; ok {
+				*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
+			}
+		}
 
 		// 获取客户端IP
 		clientIP, _, _ := net.SplitHostPort(req.RemoteAddr)
@@ -86,12 +94,11 @@ func modifyResponse(resp *http.Response) error {
 			continue
 		}
 		if hook.Pattern.MatchString(resp.Request.URL.Path) {
-			log.Debug("matched", resp.Request.URL.Path)
-			log.Debug("hook", hook.Pattern.String())
-			log.Debug("hook start", resp.Request.URL.Path)
 			hookStart := time.Now()
 			err := hook.Handler(resp)
-			log.Debugf("hook %s cost: %v", resp.Request.URL.Path, time.Since(hookStart))
+			log.WithFields(log.Fields{
+				"route": hook.Pattern.String(), "duration_ms": time.Since(hookStart).Milliseconds(),
+			}).Debug("proxy response hook")
 			return err
 		}
 	}

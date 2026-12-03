@@ -52,19 +52,7 @@ func main() {
 
 	http.Handle("/", newEmbyProxy(target))
 
-	// 异步获取图片
-	for _, lib := range config.Library {
-		libCopy := lib // 防止闭包变量问题
-		go func(l Library) {
-			// 这里可以只传递 l 和必要的参数
-			// 比如 userId、token 等
-			// getImage 需要调整为接收这些参数
-			err := getImage(&l)
-			if err != nil {
-				log.Warn("getImage error", err)
-			}
-		}(libCopy)
-	}
+	go generateCovers(config.Library, getImage)
 
 	log.Info("emby-virtual-lib listen on :8000")
 	http.ListenAndServe(":8000", nil)

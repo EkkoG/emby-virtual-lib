@@ -1,13 +1,22 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	virtualLookupTimeout = 5 * time.Second
+	coverRequestTimeout  = 15 * time.Second
+	coverCandidateLimit  = 100
 )
 
 // 获取 userId
@@ -37,13 +46,13 @@ func (e *upstreamStatusError) Error() string {
 
 // 通用 GET 请求并解析 JSON
 func doGetJSON(
+	ctx context.Context,
 	baseURL string,
 	query url.Values,
 	headers http.Header,
 	cookies []*http.Cookie,
 ) (map[string]interface{}, error) {
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", baseURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +67,7 @@ func doGetJSON(
 	for _, c := range cookies {
 		req.AddCookie(c)
 	}
-	resp, err := client.Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -115,22 +124,30 @@ func queryValue(query url.Values, key string) string {
 	return ""
 }
 
-func getCoverItems(lib Library, apiKey string) ([]map[string]interface{}, error) {
+func getCoverItems(ctx context.Context, lib Library, apiKey string) ([]map[string]interface{}, error) {
+	ctx, cancel := context.WithTimeout(ctx, coverRequestTimeout)
+	defer cancel()
 	query := url.Values{}
 	if lib.GetParamKey() != "" && lib.ResourceID != "" {
 		query.Set(lib.GetParamKey(), lib.ResourceID)
 	}
 	query.Set("ImageTypeLimit", "1")
+	query.Set("EnableImages", "true")
+	query.Set("EnableImageTypes", "Primary")
+	query.Set("EnableUserData", "false")
 	if lib.NeedRecursive() {
 		query.Set("Recursive", "true")
 	}
-	query.Set("Fields", "BasicSyncInfo,CanDelete,CanDownload,PrimaryImageAspectRatio,ProductionYear,Status,EndDate")
-	query.Set("EnableTotalRecordCount", "true")
+	query.Set("Limit", strconv.Itoa(coverCandidateLimit))
+	query.Set("EnableTotalRecordCount", "false")
 	query.Set("API_KEY", apiKey)
 
 	headers := http.Header{"Accept": {"application/json"}}
-	data, err := doGetJSON(embyURL("/emby/Items", ""), query, headers, nil)
+	data, err := doGetJSON(ctx, embyURL("/emby/Items", ""), query, headers, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("fetch cover items: %w", ctx.Err())
+		}
 		var status *upstreamStatusError
 		if errors.As(err, &status) {
 			return nil, fmt.Errorf("fetch cover items: %w", status)
@@ -163,6 +180,8 @@ var virtualItemQueryParams = []string{
 }
 
 func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[string]interface{}, error) {
+	ctx, cancel := context.WithTimeout(originalReq.Context(), virtualLookupTimeout)
+	defer cancel()
 	originalQuery := originalReq.URL.Query()
 	query := url.Values{}
 	for _, key := range virtualItemQueryParams {
@@ -195,8 +214,11 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 		}
 	}
 	endpoint := embyURL("/emby/Users/{userId}/Items", getUserId(originalReq))
-	data, err := doGetJSON(endpoint, query, headers, originalReq.Cookies())
+	data, err := doGetJSON(ctx, endpoint, query, headers, originalReq.Cookies())
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		var status *upstreamStatusError
 		if errors.As(err, &status) {
 			return nil, status
