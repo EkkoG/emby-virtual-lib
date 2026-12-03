@@ -25,10 +25,8 @@ func testProxy(t *testing.T, upstream http.HandlerFunc) *httputil.ReverseProxy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.ModifyResponse = modifyResponse
 	config.EmbyServer = server.URL
-	return proxy
+	return newEmbyProxy(target)
 }
 
 func testLibraries(t *testing.T, libraries ...Library) {

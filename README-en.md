@@ -61,14 +61,14 @@ library:
 
 ### Local (Go)
 
-1. Install Go 1.22 or higher
+1. Install Go 1.23 or higher
 2. Install dependencies:
    ```bash
    go mod tidy
    ```
 3. Build:
    ```bash
-   go build -o emby-virtual-lib main.go
+   go build -o emby-virtual-lib .
    ```
 4. Run:
    ```bash

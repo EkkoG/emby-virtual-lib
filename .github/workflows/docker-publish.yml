@@ -11,7 +11,7 @@ on:
     branches: [ "main" ]
     tags: [ 'v*.*.*' ]
     paths:
-      - 'main.go'
+      - '**/*.go'
       - 'go.mod'
       - 'go.sum'
       - 'Dockerfile'
@@ -21,7 +21,7 @@ on:
   pull_request:
     branches: [ "main" ]
     paths:
-      - 'main.go'
+      - '**/*.go'
       - 'go.mod'
       - 'go.sum'
       - 'Dockerfile'

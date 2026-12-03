@@ -61,14 +61,14 @@ library:
 
 ### 本地（Go 方式）
 
-1. 安装 Go 1.22 或更高版本
+1. 安装 Go 1.23 或更高版本
 2. 安装依赖：
    ```bash
    go mod tidy
    ```
 3. 编译：
    ```bash
-   go build -o emby-virtual-lib main.go
+   go build -o emby-virtual-lib .
    ```
 4. 运行：
    ```bash

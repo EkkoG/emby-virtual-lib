@@ -11,7 +11,7 @@ RUN go mod download
 COPY . .
 
 # 构建可执行文件
-RUN go build -o emby-virtual-lib main.go
+RUN go build -o emby-virtual-lib .
 
 # 使用更小的基础镜像运行
 FROM ghcr.io/astral-sh/uv:python3.12-alpine
@@ -32,4 +32,4 @@ COPY --from=builder /app/emby-virtual-lib .
 EXPOSE 8000
 
 # 启动服务
-CMD ["./emby-virtual-lib"] 
+CMD ["./emby-virtual-lib"]

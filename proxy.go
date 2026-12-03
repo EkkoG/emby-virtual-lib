@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/andybalholm/brotli"
+	log "github.com/sirupsen/logrus"
+)
+
+var (
+	hookViewsRe       = regexp.MustCompile(`/Users/[^/]+/Views$`)
+	hookLatestRe      = regexp.MustCompile(`/Users/[^/]+/Items/Latest$`)
+	hookDetailsRe     = regexp.MustCompile(`/Users/[^/]+/Items$`)
+	hookDetailIntroRe = regexp.MustCompile(`/Users/[^/]+/Items/\d+$`)
+	hookImageRe       = regexp.MustCompile(`/Items/(\d+)/Images/[Pp]rimary$`)
+)
+
+type ResponseHook struct {
+	Pattern *regexp.Regexp
+	Handler func(*http.Response) error
+}
+
+var responseHooks = []ResponseHook{
+	{hookViewsRe, hookViews},
+	{hookLatestRe, hookLatest},
+	{hookDetailsRe, hookDetails},
+	{hookDetailIntroRe, hookDetailIntro},
+	{hookImageRe, hookImage},
+}
+
+func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
+	proxy := httputil.NewSingleHostReverseProxy(target)
+
+	// 修改 Director 保证 Host 头正确
+	originalDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		originalDirector(req)
+		req.Host = target.Host
+
+		// 获取客户端IP
+		clientIP, _, _ := net.SplitHostPort(req.RemoteAddr)
+		if clientIP != "" {
+			// X-Forwarded-For
+			prior := req.Header.Get("X-Forwarded-For")
+			if prior != "" {
+				req.Header.Set("X-Forwarded-For", prior+", "+clientIP)
+			} else {
+				req.Header.Set("X-Forwarded-For", clientIP)
+			}
+			// X-Real-IP
+			req.Header.Set("X-Real-IP", clientIP)
+		}
+
+		// X-Forwarded-Protocol
+		scheme := "http"
+		if req.TLS != nil {
+			scheme = "https"
+		}
+		req.Header.Set("X-Forwarded-Protocol", scheme)
+	}
+
+	// 修改响应，处理重定向
+	proxy.ModifyResponse = modifyResponse
+	return proxy
+}
+
+func modifyResponse(resp *http.Response) error {
+	// A missing virtual ID can yield 404. Other upstream statuses retain their meaning.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return nil
+	}
+	method := resp.Request.Method
+	for _, hook := range responseHooks {
+		if method != http.MethodGet && !(method == http.MethodHead && hook.Pattern == hookImageRe) {
+			continue
+		}
+		if hook.Pattern.MatchString(resp.Request.URL.Path) {
+			log.Debug("matched", resp.Request.URL.Path)
+			log.Debug("hook", hook.Pattern.String())
+			log.Debug("hook start", resp.Request.URL.Path)
+			hookStart := time.Now()
+			err := hook.Handler(resp)
+			log.Debugf("hook %s cost: %v", resp.Request.URL.Path, time.Since(hookStart))
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeBodyByContentEncoding(body []byte, encoding string) ([]byte, error) {
+	input := bytes.NewReader(body)
+	switch encoding {
+	case "gzip":
+		reader, err := gzip.NewReader(input)
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		return io.ReadAll(reader)
+	case "deflate":
+		reader := flate.NewReader(input)
+		defer reader.Close()
+		return io.ReadAll(reader)
+	case "br":
+		return io.ReadAll(brotli.NewReader(input))
+	default:
+		return body, nil
+	}
+}
+
+func replaceResponse(resp *http.Response, status int, body []byte, contentType string) error {
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "gzip", "deflate", "br":
+		var err error
+		body, err = encodeBodyByContentEncoding(body, encoding)
+		if err != nil {
+			return err
+		}
+		resp.Header.Set("Content-Encoding", encoding)
+	default:
+		resp.Header.Del("Content-Encoding")
+	}
+	if resp.Body != nil {
+		resp.Body.Close()
+	}
+	resp.Body = http.NoBody
+	if resp.Request.Method != http.MethodHead {
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	resp.ContentLength = int64(len(body))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	resp.Header.Set("Content-Type", contentType)
+	for _, name := range []string{"ETag", "Last-Modified", "Content-Md5", "Digest", "Content-Digest", "Repr-Digest", "Content-Range", "Accept-Ranges", "Trailer"} {
+		resp.Header.Del(name)
+	}
+	resp.StatusCode = status
+	resp.Status = strconv.Itoa(status) + " " + http.StatusText(status)
+	resp.TransferEncoding = nil
+	resp.Trailer = nil
+	return nil
+}
+
+func encodeBodyByContentEncoding(body []byte, encoding string) ([]byte, error) {
+	var buf bytes.Buffer
+	switch encoding {
+	case "gzip":
+		gz := gzip.NewWriter(&buf)
+		_, err := gz.Write(body)
+		if err != nil {
+			return nil, err
+		}
+		gz.Close()
+		return buf.Bytes(), nil
+	case "deflate":
+		df, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		if err != nil {
+			return nil, err
+		}
+		_, err = df.Write(body)
+		if err != nil {
+			return nil, err
+		}
+		df.Close()
+		return buf.Bytes(), nil
+	case "br":
+		br := brotli.NewWriter(&buf)
+		_, err := br.Write(body)
+		if err != nil {
+			return nil, err
+		}
+		br.Close()
+		return buf.Bytes(), nil
+	default:
+		return body, nil // 不压缩
+	}
+}
