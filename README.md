@@ -28,23 +28,29 @@ library:
   - name: 所有电影
     resource_id: 8960
     resource_type: collection
+    collection_type: movies
     image: ./images/movie.png
   - name: 所有电视剧
     resource_id: 8961
     resource_type: collection
+    collection_type: tvshows
     image: ./images/tv.png
   - name: 标签
     resource_id: 10247
     resource_type: tag
+    collection_type: mixed
   - name: 类型
     resource_id: 246
     resource_type: genre
+    collection_type: mixed
   - name: 工作室
     resource_id: 10242
     resource_type: studio
+    collection_type: mixed
   - name: 演员
     resource_id: 10232
     resource_type: person
+    collection_type: mixed
 ```
 
 - `emby_server`：你的 Emby 服务器地址
@@ -55,6 +61,7 @@ library:
   - `name`：媒体库显示名称, 须唯一
   - `resource_id`：资源 id，根据 resource_type 不同，id 的含义不同
   - `resource_type`：资源类型，可选值为 `collection`、`tag`、`genre`、`studio`、`person`
+  - `collection_type`：必填。电影库用 `movies`，剧集库用 `tvshows`，混合内容或直接列出分集的库用 `mixed`。
   - `image`：该库的图片文件路径（用于自定义图片服务）
 
 ## 构建与运行

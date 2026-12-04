@@ -191,7 +191,16 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 		}
 	}
 	if query.Get("IncludeItemTypes") == "" {
-		query.Set("IncludeItemTypes", defaultVirtualTypes)
+		itemTypes := defaultVirtualTypes
+		if defaults == nil {
+			switch lib.CollectionType {
+			case collectionMovies:
+				itemTypes = "Movie"
+			case collectionTVShows:
+				itemTypes = "Series"
+			}
+		}
+		query.Set("IncludeItemTypes", itemTypes)
 	}
 	if lib.NeedRecursive() && !query.Has("Recursive") {
 		query.Set("Recursive", "true")
@@ -215,68 +224,26 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 		}
 	}
 	endpoint := embyURL("/emby/Users/{userId}/Items", getUserId(originalReq))
-	cookies := originalReq.Cookies()
-	data, count, err := fetchVirtualItems(ctx, endpoint, query, headers, cookies)
-	if err != nil {
-		return nil, err
-	}
-	// The synthetic TV view makes some clients request Series even when the backing
-	// collection contains only movies or episodes.
-	if count == 0 && defaults == nil && isVirtualSeriesBrowse(originalQuery) {
-		start, _ := strconv.Atoi(query.Get("StartIndex"))
-		total, hasTotal := data["TotalRecordCount"].(json.Number)
-		hasTotal = hasTotal && !strings.EqualFold(query.Get("EnableTotalRecordCount"), "false")
-		// An empty page past the end of a series list does not mean there are no series.
-		if (hasTotal && total == "0") || (!hasTotal && start == 0) {
-			query.Set("IncludeItemTypes", defaultVirtualTypes)
-			data, _, err = fetchVirtualItems(ctx, endpoint, query, headers, cookies)
-		}
-	}
-	return data, err
-}
-
-func isVirtualSeriesBrowse(query url.Values) bool {
-	limit, limitErr := strconv.Atoi(queryValue(query, "Limit"))
-	start, startErr := strconv.Atoi(queryValue(query, "StartIndex"))
-	if limitErr != nil || limit <= 0 || startErr != nil || start < 0 ||
-		!strings.EqualFold(queryValue(query, "IncludeItemTypes"), "Series") ||
-		!strings.EqualFold(queryValue(query, "Recursive"), "true") {
-		return false
-	}
-	for key := range query {
-		switch strings.ToLower(key) {
-		case "parentid", "includeitemtypes", "recursive", "startindex", "limit", "enabletotalrecordcount",
-			"fields", "sortby", "sortorder", "enableimages", "enableimagetypes", "imagetypelimit", "enableuserdata",
-			"api_key", "x-emby-token", "x-emby-authorization", "x-emby-client",
-			"x-emby-device-name", "x-emby-device-id", "x-emby-client-version", "x-emby-language":
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func fetchVirtualItems(ctx context.Context, endpoint string, query url.Values, headers http.Header, cookies []*http.Cookie) (map[string]interface{}, int, error) {
-	data, err := doGetJSON(ctx, endpoint, query, headers, cookies)
+	data, err := doGetJSON(ctx, endpoint, query, headers, originalReq.Cookies())
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, 0, ctx.Err()
+			return nil, ctx.Err()
 		}
 		var status *upstreamStatusError
 		if errors.As(err, &status) {
-			return nil, 0, status
+			return nil, status
 		}
 		// A transport error can include the upstream URL and its API key.
-		return nil, 0, errors.New("failed to fetch virtual library items")
+		return nil, errors.New("failed to fetch virtual library items")
 	}
 	items, ok := data["Items"].([]interface{})
 	if !ok {
-		return nil, 0, errors.New("invalid virtual library item list")
+		return nil, errors.New("invalid virtual library item list")
 	}
 	for _, item := range items {
 		if _, ok := item.(map[string]interface{}); !ok {
-			return nil, 0, errors.New("invalid item in virtual library list")
+			return nil, errors.New("invalid item in virtual library list")
 		}
 	}
-	return data, len(items), nil
+	return data, nil
 }

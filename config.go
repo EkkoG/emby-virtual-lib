@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"hash/fnv"
 	"os"
 	"strconv"
@@ -17,11 +18,18 @@ type Config struct {
 }
 
 type Library struct {
-	Name         string `yaml:"name"`
-	ResourceID   string `yaml:"resource_id"`
-	ResourceType string `yaml:"resource_type"`
-	Image        string `yaml:"image"`
+	Name           string `yaml:"name"`
+	ResourceID     string `yaml:"resource_id"`
+	ResourceType   string `yaml:"resource_type"`
+	CollectionType string `yaml:"collection_type"`
+	Image          string `yaml:"image"`
 }
+
+const (
+	collectionMovies  = "movies"
+	collectionTVShows = "tvshows"
+	collectionMixed   = "mixed"
+)
 
 func (l *Library) NeedRecursive() bool {
 	return l.ResourceType != "collection"
@@ -58,6 +66,13 @@ func LoadConfig(path string) (*Config, error) {
 	decoder := yaml.NewDecoder(f)
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, err
+	}
+	for _, lib := range cfg.Library {
+		switch lib.CollectionType {
+		case collectionMovies, collectionTVShows, collectionMixed:
+		default:
+			return nil, fmt.Errorf("library %q: collection_type must be movies, tvshows, or mixed", lib.Name)
+		}
 	}
 	return &cfg, nil
 }

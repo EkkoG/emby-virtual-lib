@@ -28,23 +28,29 @@ library:
   - name: All Movies
     resource_id: 8960
     resource_type: collection
+    collection_type: movies
     image: ./images/movie.png
   - name: All TV Shows
     resource_id: 8961
     resource_type: collection
+    collection_type: tvshows
     image: ./images/tv.png
   - name: Tag
     resource_id: 10247
     resource_type: tag
+    collection_type: mixed
   - name: Genre
     resource_id: 246
     resource_type: genre
+    collection_type: mixed
   - name: Studio
     resource_id: 10242
     resource_type: studio
+    collection_type: mixed
   - name: Actor
     resource_id: 10232
     resource_type: person
+    collection_type: mixed
 ```
 
 - `emby_server`: Your Emby server address
@@ -55,6 +61,7 @@ library:
   - `name`: Display name of the library (must be unique)
   - `resource_id`: Resource id, the meaning of id is different according to resource_type
   - `resource_type`: Resource type, optional values: `collection`, `tag`, `genre`, `studio`, `person`
+  - `collection_type`: Required. Use `movies` for movie libraries, `tvshows` for series libraries, or `mixed` for mixed content or lists of episodes.
   - `image`: Path to the image file for this library (used for custom image service)
 
 ## Build & Run

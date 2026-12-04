@@ -45,7 +45,6 @@ func hookDetailIntro(resp *http.Response) error {
     "ChildCount": 1,
     "DisplayPreferencesId": "470c3d1e3b5e4a0287ad485a5cf67207",
     "PrimaryImageAspectRatio": 1.7777777777777777,
-    "CollectionType": "tvshows",
     "ImageTags": {
         "Primary": "79219cbf328f6dfc6e2b3ad599233d34"
     },
@@ -77,6 +76,7 @@ func hookDetailIntro(resp *http.Response) error {
 	// 用库名和 hash id 替换
 	data["Name"] = lib.Name
 	data["Id"] = id
+	setVirtualCollectionType(data, lib.CollectionType)
 	data["ImageTags"] = map[string]string{
 		"Primary": id,
 	}
@@ -85,6 +85,16 @@ func hookDetailIntro(resp *http.Response) error {
 		return err
 	}
 	return replaceResponse(resp, http.StatusOK, bodyBytes, "application/json")
+}
+
+func setVirtualCollectionType(item map[string]interface{}, collectionType string) {
+	// Emby does not set CollectionType for mixed libraries.
+	if collectionType != collectionMixed {
+		item["CollectionType"] = collectionType
+	}
+	if collectionType != collectionTVShows {
+		delete(item, "Subviews")
+	}
 }
 
 func hookDetails(resp *http.Response) error {
@@ -232,7 +242,6 @@ func hookViews(resp *http.Response) error {
 		"CanDelete": false,
 		"CanDownload": false,
 		"ChildCount": 1,
-		"CollectionType": "tvshows",
 		"DateCreated": "2025-04-19T09:07:17.0000000Z",
 		"DisplayPreferencesId": "470c3d1e3b5e4a0287ad485a5cf67207",
 		"Etag": "8281abb37d32a2b95db7e5a5df4407a4",
@@ -339,6 +348,7 @@ func hookViews(resp *http.Response) error {
 		item["Id"] = id
 		item["ImageTags"] = map[string]string{"Primary": id}
 		item["ServerId"] = serverID
+		setVirtualCollectionType(item, lib.CollectionType)
 		encoded, err := json.Marshal(item)
 		if err != nil {
 			return err

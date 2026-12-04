@@ -16,21 +16,27 @@ library:
   - name: All Movies
     resource_id: 8960
     resource_type: collection
+    collection_type: movies
     # if you want to gen lib cover automatically, you should not set image
     image: ./images/Thumb.webp #213 × 120 px 或者相同比例
   - name: All TV Shows
     resource_id: 8961
     resource_type: collection
+    collection_type: tvshows
     image: ./images/Thumb.webp #213 × 120 px 或者相同比例
   - name: Tags
     resource_id: 10247
     resource_type: tag
+    collection_type: mixed
   - name: Genres
     resource_id: 246
     resource_type: genre
+    collection_type: mixed
   - name: Studios
     resource_id: 10242
     resource_type: studio
+    collection_type: mixed
   - name: Actors
     resource_id: 10232
     resource_type: person
+    collection_type: mixed

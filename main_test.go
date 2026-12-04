@@ -280,62 +280,118 @@ func TestVirtualItemsPreserveQuery(t *testing.T) {
 	}
 }
 
-func TestVirtualSeriesBrowseFallback(t *testing.T) {
-	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection"}
+func TestVirtualBrowseKeepsEmptyFilteredResult(t *testing.T) {
+	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection", CollectionType: collectionMovies}
 	testLibraries(t, lib)
 	id := HashNameToID(lib.Name)
-	const empty = `{"Items":[],"TotalRecordCount":0}`
-	const mixed = `{"Items":[{"Type":"Movie"},{"Type":"Episode"}],"TotalRecordCount":2}`
-	const series = `{"Items":[{"Type":"Series"}],"TotalRecordCount":1}`
-	const pastLast = `{"Items":[],"TotalRecordCount":1}`
+	const body = `{"Items":[],"TotalRecordCount":0}`
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("ParentId") == id {
+			http.NotFound(w, r)
+			return
+		}
+		if q.Get("ParentId") != lib.ResourceID || q.Get("IncludeItemTypes") != "Series" ||
+			q.Get("StartIndex") != "0" || q.Get("Limit") != "50" {
+			t.Errorf("unexpected query: %v", q)
+		}
+		io.WriteString(w, body)
+	})
+	got := httptest.NewRecorder()
+	path := "/emby/Users/user/Items?ParentId=" + id + "&StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series"
+	proxy.ServeHTTP(got, httptest.NewRequest(http.MethodGet, path, nil))
+	if got.Code != http.StatusOK || got.Body.String() != body {
+		t.Fatalf("response = %d %s, want %s", got.Code, got.Body, body)
+	}
+}
+
+func TestVirtualBrowseDefaultsToConfiguredMediaType(t *testing.T) {
 	for _, tc := range []struct {
-		name, query, first, want string
-		fallback                 bool
+		collectionType, query, wantFilter, wantItem string
 	}{
-		{"browser", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&ImageTypeLimit=1", empty, mixed, true},
-		{"later page without series", "startindex=50&limit=50&recursive=true&includeitemtypes=Series", empty, mixed, true},
-		{"matching series", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series", series, series, false},
-		{"past the end of series", "StartIndex=50&Limit=50&Recursive=true&IncludeItemTypes=Series", pastLast, pastLast, false},
-		{"explicit favorites", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&Filters=IsFavorite", empty, empty, false},
-		{"explicit search", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&SearchTerm=show", empty, empty, false},
-		{"by ID", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&Ids=1", empty, empty, false},
-		{"plain type filter", "IncludeItemTypes=Series", empty, empty, false},
+		{collectionTVShows, "", "Series", "Series"},
+		{collectionMovies, "", "Movie", "Movie"},
+		{collectionMixed, "", defaultVirtualTypes, "Episode"},
+		{collectionTVShows, "&IncludeItemTypes=Episode", "Episode", "Episode"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fallbackUsed := false
-			original, err := url.ParseQuery(tc.query)
-			if err != nil {
-				t.Fatal(err)
-			}
+		t.Run(tc.collectionType+tc.query, func(t *testing.T) {
+			lib := Library{Name: "Virtual", ResourceType: "collection", ResourceID: "real", CollectionType: tc.collectionType}
+			testLibraries(t, lib)
+			id := HashNameToID(lib.Name)
 			proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
-				q := r.URL.Query()
-				switch q.Get("ParentId") {
-				case id:
+				if r.URL.Query().Get("ParentId") == id {
 					http.NotFound(w, r)
-				case lib.ResourceID:
-					if q.Get("StartIndex") != queryValue(original, "StartIndex") || q.Get("Limit") != queryValue(original, "Limit") {
-						t.Error("requery changed pagination")
-					}
-					if q.Get("IncludeItemTypes") == "Series" {
-						io.WriteString(w, tc.first)
-						return
-					}
-					fallbackUsed = true
-					if q.Get("IncludeItemTypes") != defaultVirtualTypes {
-						t.Errorf("unexpected fallback types: %q", q.Get("IncludeItemTypes"))
-					}
-					io.WriteString(w, mixed)
-				default:
-					t.Error("unexpected parent")
-					http.NotFound(w, r)
+					return
 				}
+				if got := r.URL.Query().Get("IncludeItemTypes"); got != tc.wantFilter {
+					t.Errorf("IncludeItemTypes = %q, want %q", got, tc.wantFilter)
+				}
+				io.WriteString(w, `{"Items":[{"Type":"`+tc.wantItem+`"}]}`)
 			})
 			got := httptest.NewRecorder()
-			proxy.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/emby/Users/user/Items?ParentId="+id+"&"+tc.query, nil))
-			if got.Code != 200 || got.Body.String() != tc.want || fallbackUsed != tc.fallback {
-				t.Fatalf("response = %d %s, fallback = %t, want %s and %t", got.Code, got.Body, fallbackUsed, tc.want, tc.fallback)
+			proxy.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/emby/Users/user/Items?ParentId="+id+tc.query, nil))
+			if got.Code != http.StatusOK || got.Body.String() != `{"Items":[{"Type":"`+tc.wantItem+`"}]}` {
+				t.Fatalf("unexpected response: %d %s", got.Code, got.Body)
 			}
 		})
+	}
+}
+
+func TestVirtualLibraryMetadataUsesConfiguredType(t *testing.T) {
+	libs := []Library{
+		{Name: "TV", CollectionType: collectionTVShows},
+		{Name: "Movies", CollectionType: collectionMovies},
+		{Name: "Mixed", CollectionType: collectionMixed},
+	}
+	testLibraries(t, libs...)
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/Views") {
+			io.WriteString(w, `{"Items":[{"Id":"1","Type":"CollectionFolder","ServerId":"server"}]}`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	home := httptest.NewRecorder()
+	proxy.ServeHTTP(home, httptest.NewRequest(http.MethodGet, "/emby/Users/user/Views", nil))
+	type libraryDTO struct {
+		CollectionType *string
+		Subviews       []string
+	}
+	var views struct{ Items []libraryDTO }
+	if err := json.Unmarshal(home.Body.Bytes(), &views); err != nil || len(views.Items) != len(libs)+1 {
+		t.Fatalf("invalid library view response: %d %v", home.Code, err)
+	}
+	for i, lib := range libs {
+		detail := httptest.NewRecorder()
+		proxy.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, "/emby/Users/user/Items/"+HashNameToID(lib.Name), nil))
+		var item libraryDTO
+		if err := json.Unmarshal(detail.Body.Bytes(), &item); detail.Code != 200 || err != nil {
+			t.Fatalf("invalid virtual detail: %d %v", detail.Code, err)
+		}
+		for _, value := range []*string{views.Items[i].CollectionType, item.CollectionType} {
+			if lib.CollectionType == collectionMixed && value != nil ||
+				lib.CollectionType != collectionMixed && (value == nil || *value != lib.CollectionType) {
+				t.Errorf("incorrect type for %s: %v", lib.Name, value)
+			}
+		}
+		if (len(item.Subviews) > 0) != (lib.CollectionType == collectionTVShows) {
+			t.Errorf("incorrect subviews for %s: %v", lib.Name, item.Subviews)
+		}
+	}
+}
+
+func TestLoadConfigRequiresLibraryType(t *testing.T) {
+	if _, err := LoadConfig("example.yaml"); err != nil {
+		t.Fatalf("example configuration is invalid: %v", err)
+	}
+	for _, field := range []string{"", "    collection_type: invalid\n"} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("library:\n  - name: Example\n"+field), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "collection_type") {
+			t.Fatalf("expected configuration type error, got %v", err)
+		}
 	}
 }
 
