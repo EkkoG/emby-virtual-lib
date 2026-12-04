@@ -280,6 +280,65 @@ func TestVirtualItemsPreserveQuery(t *testing.T) {
 	}
 }
 
+func TestVirtualSeriesBrowseFallback(t *testing.T) {
+	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection"}
+	testLibraries(t, lib)
+	id := HashNameToID(lib.Name)
+	const empty = `{"Items":[],"TotalRecordCount":0}`
+	const mixed = `{"Items":[{"Type":"Movie"},{"Type":"Episode"}],"TotalRecordCount":2}`
+	const series = `{"Items":[{"Type":"Series"}],"TotalRecordCount":1}`
+	const pastLast = `{"Items":[],"TotalRecordCount":1}`
+	for _, tc := range []struct {
+		name, query, first, want string
+		fallback                 bool
+	}{
+		{"browser", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&ImageTypeLimit=1", empty, mixed, true},
+		{"later page without series", "startindex=50&limit=50&recursive=true&includeitemtypes=Series", empty, mixed, true},
+		{"matching series", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series", series, series, false},
+		{"past the end of series", "StartIndex=50&Limit=50&Recursive=true&IncludeItemTypes=Series", pastLast, pastLast, false},
+		{"explicit favorites", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&Filters=IsFavorite", empty, empty, false},
+		{"explicit search", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&SearchTerm=show", empty, empty, false},
+		{"by ID", "StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series&Ids=1", empty, empty, false},
+		{"plain type filter", "IncludeItemTypes=Series", empty, empty, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fallbackUsed := false
+			original, err := url.ParseQuery(tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch q.Get("ParentId") {
+				case id:
+					http.NotFound(w, r)
+				case lib.ResourceID:
+					if q.Get("StartIndex") != queryValue(original, "StartIndex") || q.Get("Limit") != queryValue(original, "Limit") {
+						t.Error("requery changed pagination")
+					}
+					if q.Get("IncludeItemTypes") == "Series" {
+						io.WriteString(w, tc.first)
+						return
+					}
+					fallbackUsed = true
+					if q.Get("IncludeItemTypes") != defaultVirtualTypes {
+						t.Errorf("unexpected fallback types: %q", q.Get("IncludeItemTypes"))
+					}
+					io.WriteString(w, mixed)
+				default:
+					t.Error("unexpected parent")
+					http.NotFound(w, r)
+				}
+			})
+			got := httptest.NewRecorder()
+			proxy.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/emby/Users/user/Items?ParentId="+id+"&"+tc.query, nil))
+			if got.Code != 200 || got.Body.String() != tc.want || fallbackUsed != tc.fallback {
+				t.Fatalf("response = %d %s, fallback = %t, want %s and %t", got.Code, got.Body, fallbackUsed, tc.want, tc.fallback)
+			}
+		})
+	}
+}
+
 func TestVirtualLookupStopsWhenRequestEnds(t *testing.T) {
 	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection"}
 	testLibraries(t, lib)
@@ -419,9 +478,15 @@ func TestVirtualResourceResponseBoundary(t *testing.T) {
 		{"prefixed cover", "GET", "/emby/Items/" + id + "/Images/Primary", 404, 200},
 		{"unprefixed cover", "GET", "/Items/" + id + "/Images/Primary", 404, 200},
 		{"cover head", "HEAD", "/emby/Items/" + id + "/Images/Primary", 404, 200},
+		{"virtual cover upstream error", "GET", "/emby/Items/" + id + "/Images/Primary", 500, 200},
+		{"virtual cover head upstream error", "HEAD", "/emby/Items/" + id + "/Images/Primary", 500, 200},
+		{"native cover upstream error", "GET", "/Items/12/Images/Primary?Tag=" + id, 500, 500},
 		{"native cover with foreign tag", "GET", "/emby/Items/12/Images/Primary?Tag=" + id, 200, 200},
 		{"cover delete", "DELETE", "/Items/" + id + "/Images/Primary?Tag=" + id, 404, 404},
+		{"cover delete upstream error", "DELETE", "/Items/" + id + "/Images/Primary", 500, 500},
 		{"denied cover", "GET", "/Items/" + id + "/Images/Primary", 401, 401},
+		{"forbidden cover", "GET", "/Items/" + id + "/Images/Primary", 403, 403},
+		{"virtual detail upstream error", "GET", "/emby/Users/user/Items/" + id, 500, 500},
 		{"virtual detail", "GET", "/emby/Users/user/Items/" + id, 404, 200},
 		{"denied detail", "GET", "/emby/Users/user/Items/" + id, 403, 403},
 		{"denied virtual list", "GET", "/emby/Users/user/Items?ParentId=" + id, 403, 403},

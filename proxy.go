@@ -84,12 +84,16 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 }
 
 func modifyResponse(resp *http.Response) error {
-	// A missing virtual ID can yield 404. Other upstream statuses retain their meaning.
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+	// Emby 4.8 can return 500 when looking up a synthetic ID's primary image.
+	coverLookupFailed := resp.StatusCode == http.StatusInternalServerError
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound && !coverLookupFailed {
 		return nil
 	}
 	method := resp.Request.Method
 	for _, hook := range responseHooks {
+		if coverLookupFailed && hook.Pattern != hookImageRe {
+			continue
+		}
 		if method != http.MethodGet && !(method == http.MethodHead && hook.Pattern == hookImageRe) {
 			continue
 		}
