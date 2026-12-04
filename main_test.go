@@ -307,12 +307,13 @@ func TestVirtualBrowseKeepsEmptyFilteredResult(t *testing.T) {
 
 func TestVirtualBrowseDefaultsToConfiguredMediaType(t *testing.T) {
 	for _, tc := range []struct {
-		collectionType, query, wantFilter, wantItem string
+		collectionType, query, wantFilter, wantRecursive, wantItem string
 	}{
-		{collectionTVShows, "", "Series", "Series"},
-		{collectionMovies, "", "Movie", "Movie"},
-		{collectionMixed, "", defaultVirtualTypes, "Episode"},
-		{collectionTVShows, "&IncludeItemTypes=Episode", "Episode", "Episode"},
+		{collectionTVShows, "", "Series", "false", "Series"},
+		{collectionTVShows, "&IncludeItemTypes=Series&Recursive=true", "Series", "false", "Series"},
+		{collectionMovies, "&Recursive=true", "Movie", "true", "Movie"},
+		{collectionMixed, "&Recursive=true", defaultVirtualTypes, "true", "Episode"},
+		{collectionTVShows, "&IncludeItemTypes=Episode&Recursive=true", "Episode", "true", "Episode"},
 	} {
 		t.Run(tc.collectionType+tc.query, func(t *testing.T) {
 			lib := Library{Name: "Virtual", ResourceType: "collection", ResourceID: "real", CollectionType: tc.collectionType}
@@ -323,8 +324,12 @@ func TestVirtualBrowseDefaultsToConfiguredMediaType(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
-				if got := r.URL.Query().Get("IncludeItemTypes"); got != tc.wantFilter {
+				q := r.URL.Query()
+				if got := q.Get("IncludeItemTypes"); got != tc.wantFilter {
 					t.Errorf("IncludeItemTypes = %q, want %q", got, tc.wantFilter)
+				}
+				if got := q.Get("Recursive"); got != tc.wantRecursive {
+					t.Errorf("Recursive = %q, want %q", got, tc.wantRecursive)
 				}
 				io.WriteString(w, `{"Items":[{"Type":"`+tc.wantItem+`"}]}`)
 			})

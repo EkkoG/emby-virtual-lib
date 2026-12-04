@@ -205,6 +205,11 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 	if lib.NeedRecursive() && !query.Has("Recursive") {
 		query.Set("Recursive", "true")
 	}
+	// Emby 4.8 can return episodes for a recursive Series query inside a collection.
+	if defaults == nil && lib.ResourceType == "collection" && lib.CollectionType == collectionTVShows &&
+		strings.EqualFold(query.Get("IncludeItemTypes"), "Series") {
+		query.Set("Recursive", "false")
+	}
 	for key, values := range defaults {
 		if !query.Has(key) {
 			query[key] = values
