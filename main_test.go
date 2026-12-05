@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -171,7 +175,7 @@ func TestVirtualItemsAuthenticationAndPagination(t *testing.T) {
 	oldConfig, oldMap := config, libraryMap
 	defer func() { config, libraryMap = oldConfig, oldMap }()
 	config = Config{EmbyServer: server.URL}
-	libraryMap = map[string]Library{"virtual-id": {ResourceID: "real-id", ResourceType: "collection"}}
+	libraryMap = map[string]Library{"virtual-id": {Source: LibrarySource{Type: sourceCollectionMembers, ID: "real-id"}}}
 	req := httptest.NewRequest("GET", "/emby/Users/user/Items?ParentId=virtual-id&api_key=test-key&StartIndex=2&Limit=5", nil)
 	resp := &http.Response{Request: req, Header: http.Header{}}
 	if err := hookDetails(resp); err != nil {
@@ -204,7 +208,7 @@ func TestVirtualItemsUpstreamFailure(t *testing.T) {
 	oldConfig, oldMap := config, libraryMap
 	defer func() { config, libraryMap = oldConfig, oldMap }()
 	config = Config{EmbyServer: server.URL}
-	libraryMap = map[string]Library{"virtual-id": {ResourceID: "real-id", ResourceType: "collection"}}
+	libraryMap = map[string]Library{"virtual-id": {Source: LibrarySource{Type: sourceCollectionMembers, ID: "real-id"}}}
 	req := httptest.NewRequest("GET", "/emby/Users/user/Items?ParentId=virtual-id", nil)
 	if err := hookDetails(&http.Response{Request: req, Header: http.Header{}}); err == nil {
 		t.Fatal("expected upstream failure instead of null response")
@@ -216,7 +220,7 @@ func TestVirtualItemsUpstreamFailure(t *testing.T) {
 }
 
 func TestVirtualItemsPreserveQuery(t *testing.T) {
-	lib := Library{Name: "Virtual tag", ResourceID: "tag-1", ResourceType: "tag"}
+	lib := Library{Name: "Virtual tag", Source: LibrarySource{Type: sourceLibrary, ID: "real-library", Filter: &SourceFilter{Type: "tag", ID: "tag-1"}}}
 	testLibraries(t, lib)
 	parentID := HashNameToID(lib.Name)
 	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
@@ -228,15 +232,13 @@ func TestVirtualItemsPreserveQuery(t *testing.T) {
 		case query.Get("TagIds") == "tag-1":
 			for k, want := range map[string]string{
 				"SearchTerm": "film", "IncludeItemTypes": "Movie", "Recursive": "true",
+				"ParentId": "real-library", "GenreIds": "genre-2", "GroupItemsIntoCollections": "false",
 				"EnableImages": "false", "EnableUserData": "false", "StartIndex": "0", "Limit": "5",
 				"Fields": "ProviderIds", "Filters": "IsFavorite", "SortBy": "SortName", "api_key": "test-query-key",
 			} {
 				if got := query.Get(k); got != want {
 					t.Errorf("%s = %q, want %q", k, got, want)
 				}
-			}
-			if query.Has("ParentId") || query.Has("parentid") {
-				t.Error("virtual ParentId was forwarded to Emby")
 			}
 			if r.Header.Get("X-Emby-Token") != "test-header-key" || r.Header.Get("Authorization") != "Bearer test-bearer-key" ||
 				r.Header.Get("Cookie") != "session=test-cookie" {
@@ -257,7 +259,7 @@ func TestVirtualItemsPreserveQuery(t *testing.T) {
 		logger.SetOutput(oldOut)
 		logger.SetLevel(oldLevel)
 	})
-	path := "/emby/Users/user/Items?parentid=" + parentID + "&tagids=other&searchterm=film&includeitemtypes=Movie" +
+	path := "/emby/Users/user/Items?parentid=" + parentID + "&tagids=tag-1&genreids=genre-2&recursive=false&GroupItemsIntoCollections=true&searchterm=film&includeitemtypes=Movie" +
 		"&enableImages=false&enableuserdata=false&startindex=0&limit=5&fields=ProviderIds&filters=IsFavorite&sortby=SortName&api_key=test-query-key"
 	req := httptest.NewRequest(http.MethodGet, path, nil)
 	req.Header.Set("X-Emby-Token", "test-header-key")
@@ -281,7 +283,7 @@ func TestVirtualItemsPreserveQuery(t *testing.T) {
 }
 
 func TestVirtualBrowseKeepsEmptyFilteredResult(t *testing.T) {
-	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection", CollectionType: collectionMovies}
+	lib := Library{Name: "Virtual", Source: LibrarySource{Type: sourceCollectionMembers, ID: "real"}, CollectionType: collectionMovies}
 	testLibraries(t, lib)
 	id := HashNameToID(lib.Name)
 	const body = `{"Items":[],"TotalRecordCount":0}`
@@ -291,32 +293,102 @@ func TestVirtualBrowseKeepsEmptyFilteredResult(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if q.Get("ParentId") != lib.ResourceID || q.Get("IncludeItemTypes") != "Series" ||
-			q.Get("StartIndex") != "0" || q.Get("Limit") != "50" {
+		if q.Get("ParentId") != lib.Source.ID || q.Get("IncludeItemTypes") != "Series" ||
+			q.Get("Ids") != "series-id" || q.Get("Recursive") != "false" ||
+			q.Get("GroupItemsIntoCollections") != "false" || q.Get("StartIndex") != "0" || q.Get("Limit") != "50" {
 			t.Errorf("unexpected query: %v", q)
 		}
 		io.WriteString(w, body)
 	})
 	got := httptest.NewRecorder()
-	path := "/emby/Users/user/Items?ParentId=" + id + "&StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series"
+	path := "/emby/Users/user/Items?ParentId=" + id + "&Ids=series-id&StartIndex=0&Limit=50&Recursive=true&IncludeItemTypes=Series"
 	proxy.ServeHTTP(got, httptest.NewRequest(http.MethodGet, path, nil))
 	if got.Code != http.StatusOK || got.Body.String() != body {
 		t.Fatalf("response = %d %s, want %s", got.Code, got.Body, body)
 	}
 }
 
+func TestVirtualSourceFilterRejectsConflicts(t *testing.T) {
+	lib := Library{Name: "Virtual", CollectionType: collectionMovies, Source: LibrarySource{
+		Type: sourceLibrary, ID: "real", Filter: &SourceFilter{Type: "studio", ID: "studio-1"},
+	}}
+	testLibraries(t, lib)
+	id := HashNameToID(lib.Name)
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ParentId") != id {
+			t.Error("conflicting filter triggered an upstream lookup")
+		}
+		http.NotFound(w, r)
+	})
+	for _, path := range []string{"/Items", "/Items/Latest"} {
+		for _, query := range []string{"StudioIds=studio-2", "studioids=studio-1,studio-2", "StudioIds=studio-1&studioids=studio-2", "StudioIds=studio-1&StudioIds=studio-2", "StudioIds="} {
+			got := httptest.NewRecorder()
+			proxy.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/emby/Users/user"+path+"?ParentId="+id+"&"+query, nil))
+			if got.Code != http.StatusBadRequest || !strings.Contains(got.Body.String(), "conflicts") {
+				t.Errorf("%s with %s: HTTP %d %s", path, query, got.Code, got.Body)
+			}
+		}
+	}
+}
+
+func TestVirtualSeriesKeepNativeIdentity(t *testing.T) {
+	lib := Library{Name: "Virtual TV", CollectionType: collectionTVShows, Source: LibrarySource{Type: sourceLibrary, ID: "real"}}
+	testLibraries(t, lib)
+	id := HashNameToID(lib.Name)
+	const series = `{"Type":"Series","Id":"123","UserData":{"PlaybackPositionTicks":8241,"IsFavorite":true,"Played":true},"ImageTags":{"Primary":"original"}}`
+	items := `{"Items":[` + series + `],"TotalRecordCount":1}`
+	fixtures := map[string]string{
+		"/emby/Users/user/Items?ParentId=real&Recursive=true":                items,
+		"/emby/Users/user/Items/123":                                         series,
+		"/emby/Shows/123/Seasons?UserId=user":                                `{"Items":[{"Type":"Season","Id":"124"}]}`,
+		"/emby/Shows/123/Episodes?SeasonId=124&UserId=user":                  `{"Items":[{"Type":"Episode","Id":"125"}]}`,
+		"/emby/Users/user/Items?ParentId=124&GroupItemsIntoCollections=true": `{"Items":[{"Type":"Episode","Id":"125"}]}`,
+	}
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ParentId") == id {
+			http.NotFound(w, r)
+			return
+		}
+		if body, ok := fixtures[r.URL.RequestURI()]; ok {
+			io.WriteString(w, body)
+			return
+		}
+		q := r.URL.Query()
+		if r.URL.Path == "/emby/Users/user/Items" && q.Get("ParentId") == "real" &&
+			q.Get("Recursive") == "true" && q.Get("IncludeItemTypes") == "Series" && q.Get("GroupItemsIntoCollections") == "false" {
+			io.WriteString(w, items)
+			return
+		}
+		t.Errorf("unexpected upstream path %s", r.URL.RequestURI())
+		http.NotFound(w, r)
+	})
+	fixtures["/emby/Users/user/Items?ParentId="+id] = items
+	for path, want := range fixtures {
+		got := httptest.NewRecorder()
+		proxy.ServeHTTP(got, httptest.NewRequest(http.MethodGet, path, nil))
+		var wantJSON, gotJSON any
+		if err := json.Unmarshal([]byte(want), &wantJSON); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(got.Body.Bytes(), &gotJSON); got.Code != http.StatusOK || err != nil || !reflect.DeepEqual(gotJSON, wantJSON) {
+			t.Errorf("%s: HTTP %d body %s, want %s", path, got.Code, got.Body, want)
+		}
+	}
+}
+
 func TestVirtualBrowseDefaultsToConfiguredMediaType(t *testing.T) {
 	for _, tc := range []struct {
-		collectionType, query, wantFilter, wantRecursive, wantItem string
+		sourceType, collectionType, query, wantFilter, wantRecursive, wantItem string
 	}{
-		{collectionTVShows, "", "Series", "false", "Series"},
-		{collectionTVShows, "&IncludeItemTypes=Series&Recursive=true", "Series", "false", "Series"},
-		{collectionMovies, "&Recursive=true", "Movie", "true", "Movie"},
-		{collectionMixed, "&Recursive=true", defaultVirtualTypes, "true", "Episode"},
-		{collectionTVShows, "&IncludeItemTypes=Episode&Recursive=true", "Episode", "true", "Episode"},
+		{sourceCollectionMembers, collectionTVShows, "", "Series", "false", "Series"},
+		{sourceCollectionMembers, collectionTVShows, "&IncludeItemTypes=Series&Recursive=true", "Series", "false", "Series"},
+		{sourceLibrary, collectionTVShows, "&Recursive=false", "Series", "true", "Series"},
+		{sourceLibrary, collectionMovies, "", "Movie", "true", "Movie"},
+		{sourceCollectionMembers, collectionMixed, "&Recursive=true", defaultVirtualTypes, "false", "Episode"},
+		{sourceCollectionMembers, collectionTVShows, "&IncludeItemTypes=Episode&Recursive=true", "Episode", "false", "Episode"},
 	} {
-		t.Run(tc.collectionType+tc.query, func(t *testing.T) {
-			lib := Library{Name: "Virtual", ResourceType: "collection", ResourceID: "real", CollectionType: tc.collectionType}
+		t.Run(tc.sourceType+"/"+tc.collectionType+tc.query, func(t *testing.T) {
+			lib := Library{Name: "Virtual", Source: LibrarySource{Type: tc.sourceType, ID: "real"}, CollectionType: tc.collectionType}
 			testLibraries(t, lib)
 			id := HashNameToID(lib.Name)
 			proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
@@ -347,6 +419,11 @@ func TestVirtualLibraryMetadataUsesConfiguredType(t *testing.T) {
 		{Name: "TV", CollectionType: collectionTVShows},
 		{Name: "Movies", CollectionType: collectionMovies},
 		{Name: "Mixed", CollectionType: collectionMixed},
+	}
+	wantSubviews := [][]string{
+		{"series", "studios", "genres", "episodes", "series", "folders"},
+		{"movies", "folders"},
+		{"folders"},
 	}
 	testLibraries(t, libs...)
 	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
@@ -379,8 +456,11 @@ func TestVirtualLibraryMetadataUsesConfiguredType(t *testing.T) {
 				t.Errorf("incorrect type for %s: %v", lib.Name, value)
 			}
 		}
-		if (len(item.Subviews) > 0) != (lib.CollectionType == collectionTVShows) {
-			t.Errorf("incorrect subviews for %s: %v", lib.Name, item.Subviews)
+		if item.Subviews == nil || !slices.Equal(item.Subviews, wantSubviews[i]) {
+			t.Errorf("Subviews for %s = %#v, want %v", lib.Name, item.Subviews, wantSubviews[i])
+		}
+		if views.Items[i].Subviews != nil {
+			t.Errorf("unexpected Subviews in library view for %s: %v", lib.Name, views.Items[i].Subviews)
 		}
 	}
 }
@@ -400,8 +480,43 @@ func TestLoadConfigRequiresLibraryType(t *testing.T) {
 	}
 }
 
+func TestLoadConfigValidatesLibrarySource(t *testing.T) {
+	const prefix = "library:\n  - name: Example\n    collection_type: movies\n"
+	for _, test := range []struct {
+		name, fields, want string
+	}{
+		{"missing source", "", "source.type"},
+		{"legacy fields", "    resource_id: 12\n    resource_type: collection\n", "replace resource_id and resource_type"},
+		{"legacy field with source", "    resource_id: null\n    source: {type: library, id: 12}\n", "replace resource_id and resource_type"},
+		{"unknown source", "    source: {type: collection, id: 12}\n", "source.type"},
+		{"missing native ID", "    source: {type: library}\n", "source.id"},
+		{"collection filter", "    source: {type: collection_members, id: 12, filter: {type: tag, id: 34}}\n", "source.filter"},
+		{"invalid filter type", "    source: {type: library, id: 12, filter: {type: actor, id: 34}}\n", "source.filter.type"},
+		{"missing filter ID", "    source: {type: library, id: 12, filter: {type: tag}}\n", "source.filter.id"},
+		{"multiple filter IDs", "    source: {type: library, id: 12, filter: {type: tag, id: '34,56'}}\n", "source.filter.id"},
+		{"unknown source field", "    source: {type: library, id: 12, fitler: {type: tag, id: 34}}\n", "fitler"},
+		{"native source", "    source: {type: library, id: 12}\n", ""},
+		{"filtered native source", "    source: {type: library, id: 12, filter: {type: studio, id: 34}}\n", ""},
+		{"collection source", "    source: {type: collection_members, id: 12}\n", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(prefix+test.fields), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadConfig(path)
+			switch {
+			case test.want == "" && err != nil:
+				t.Fatal(err)
+			case test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)):
+				t.Fatalf("LoadConfig error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
 func TestVirtualLookupStopsWhenRequestEnds(t *testing.T) {
-	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection"}
+	lib := Library{Name: "Virtual", Source: LibrarySource{Type: sourceCollectionMembers, ID: "real"}}
 	testLibraries(t, lib)
 	for _, tc := range []struct {
 		name   string
@@ -455,7 +570,7 @@ func TestVirtualLookupStopsWhenRequestEnds(t *testing.T) {
 }
 
 func TestVirtualLatestResponse(t *testing.T) {
-	lib := Library{Name: "Virtual", ResourceID: "real", ResourceType: "collection"}
+	lib := Library{Name: "Virtual", Source: LibrarySource{Type: sourceCollectionMembers, ID: "real"}}
 	testLibraries(t, lib)
 	parentID := HashNameToID(lib.Name)
 	for _, tc := range []struct {
@@ -491,8 +606,8 @@ func TestVirtualLatestResponse(t *testing.T) {
 						t.Errorf("%s was not forwarded correctly: %q", key, q.Get(key))
 					}
 				}
-				if q.Has("GroupItems") || q.Has("GroupItemsIntoCollections") {
-					t.Error("Latest grouping was applied to the Items endpoint")
+				if q.Has("GroupItems") || q.Get("GroupItemsIntoCollections") != "false" {
+					t.Error("Latest did not disable grouping on the Items endpoint")
 				}
 				if tc.second == 401 {
 					w.Header().Set("WWW-Authenticate", `Emby realm="test"`)
@@ -500,7 +615,7 @@ func TestVirtualLatestResponse(t *testing.T) {
 				w.WriteHeader(tc.second)
 				io.WriteString(w, tc.body)
 			})
-			path := "/emby/Users/user/Items/Latest?parentid=" + parentID + "&EnableUserData=false&Recursive=false&GroupItems=true"
+			path := "/emby/Users/user/Items/Latest?parentid=" + parentID + "&EnableUserData=false&Recursive=true&GroupItems=true&GroupItemsIntoCollections=true"
 			if tc.wantPlayed != "false" {
 				path += "&isplayed=true"
 			}
@@ -522,13 +637,66 @@ func TestVirtualLatestResponse(t *testing.T) {
 	}
 }
 
+func TestVirtualLookupDoesNotFallBackToInstanceKey(t *testing.T) {
+	const (
+		instanceKey = "configured-instance-key"
+		clientToken = "restricted-client-token"
+	)
+	lib := Library{Name: "Virtual", Source: LibrarySource{Type: sourceLibrary, ID: "real"}}
+	testLibraries(t, lib)
+	config.EmbyApiKey = instanceKey
+	id := HashNameToID(lib.Name)
+	for _, endpoint := range []string{"/Items", "/Items/Latest"} {
+		for _, tc := range []struct {
+			name, token string
+			status      int
+		}{
+			{"no client credentials", "", http.StatusUnauthorized},
+			{"restricted client", clientToken, http.StatusForbidden},
+		} {
+			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
+				var calls atomic.Int32
+				proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					query := r.URL.Query()
+					if strings.Contains(r.URL.RawQuery, instanceKey) || strings.Contains(fmt.Sprint(r.Header), instanceKey) {
+						t.Error("instance credential was sent in a user request")
+						io.WriteString(w, `{"Items":[{"Id":"restricted-item"}]}`)
+						return
+					}
+					if got := r.Header.Get("X-Emby-Token"); got != tc.token {
+						t.Error("client token differs")
+					}
+					if query.Get("ParentId") == id {
+						http.NotFound(w, r)
+						return
+					}
+					if query.Get("ParentId") != "real" || !strings.HasSuffix(r.URL.Path, "/Items") {
+						t.Error("unexpected source query")
+					}
+					w.WriteHeader(tc.status)
+				})
+				req := httptest.NewRequest(http.MethodGet, "/emby/Users/user"+endpoint+"?ParentId="+id, nil)
+				if tc.token != "" {
+					req.Header.Set("X-Emby-Token", tc.token)
+				}
+				got := httptest.NewRecorder()
+				proxy.ServeHTTP(got, req)
+				if got.Code != tc.status || calls.Load() != 2 {
+					t.Errorf("status = %d, upstream requests = %d; want %d and 2", got.Code, calls.Load(), tc.status)
+				}
+			})
+		}
+	}
+}
+
 func TestVirtualResourceResponseBoundary(t *testing.T) {
 	imagePath := filepath.Join(t.TempDir(), "cover.png")
 	image := []byte("\x89PNG\r\n\x1a\n")
 	if err := os.WriteFile(imagePath, image, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	lib := Library{Name: "Virtual", Image: imagePath, ResourceID: "real", ResourceType: "collection"}
+	lib := Library{Name: "Virtual", Image: imagePath, Source: LibrarySource{Type: sourceCollectionMembers, ID: "real"}}
 	testLibraries(t, lib)
 	id := HashNameToID(lib.Name)
 	const upstreamBody = "original upstream response"
@@ -551,7 +719,7 @@ func TestVirtualResourceResponseBoundary(t *testing.T) {
 		{"virtual detail", "GET", "/emby/Users/user/Items/" + id, 404, 200},
 		{"denied detail", "GET", "/emby/Users/user/Items/" + id, 403, 403},
 		{"denied virtual list", "GET", "/emby/Users/user/Items?ParentId=" + id, 403, 403},
-		{"native Latest", "GET", "/emby/Users/user/Items/Latest?ParentId=123", 200, 200},
+		{"native Latest", "GET", "/emby/Users/user/Items/Latest?ParentId=123&GroupItems=true", 200, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {

@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"os"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -18,28 +19,35 @@ type Config struct {
 }
 
 type Library struct {
-	Name           string `yaml:"name"`
-	ResourceID     string `yaml:"resource_id"`
-	ResourceType   string `yaml:"resource_type"`
-	CollectionType string `yaml:"collection_type"`
-	Image          string `yaml:"image"`
+	Name           string               `yaml:"name"`
+	CollectionType string               `yaml:"collection_type"`
+	Source         LibrarySource        `yaml:"source"`
+	Image          string               `yaml:"image"`
+	UnknownFields  map[string]yaml.Node `yaml:",inline"`
+}
+
+type LibrarySource struct {
+	Type   string        `yaml:"type"`
+	ID     string        `yaml:"id"`
+	Filter *SourceFilter `yaml:"filter"`
+}
+
+type SourceFilter struct {
+	Type string `yaml:"type"`
+	ID   string `yaml:"id"`
 }
 
 const (
 	collectionMovies  = "movies"
 	collectionTVShows = "tvshows"
 	collectionMixed   = "mixed"
+
+	sourceLibrary           = "library"
+	sourceCollectionMembers = "collection_members"
 )
 
-func (l *Library) NeedRecursive() bool {
-	return l.ResourceType != "collection"
-}
-
-// 返回参数名
-func (l *Library) GetParamKey() string {
-	switch l.ResourceType {
-	case "collection":
-		return "ParentId"
+func (f SourceFilter) queryKey() string {
+	switch f.Type {
 	case "tag":
 		return "TagIds"
 	case "genre":
@@ -64,17 +72,57 @@ func LoadConfig(path string) (*Config, error) {
 	defer f.Close()
 	var cfg Config
 	decoder := yaml.NewDecoder(f)
+	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil {
 		return nil, err
 	}
 	for _, lib := range cfg.Library {
-		switch lib.CollectionType {
-		case collectionMovies, collectionTVShows, collectionMixed:
-		default:
-			return nil, fmt.Errorf("library %q: collection_type must be movies, tvshows, or mixed", lib.Name)
+		if err := lib.validate(); err != nil {
+			return nil, fmt.Errorf("library %q: %w", lib.Name, err)
 		}
 	}
 	return &cfg, nil
+}
+
+func (l Library) validate() error {
+	for field := range l.UnknownFields {
+		if field == "resource_id" || field == "resource_type" {
+			return fmt.Errorf("replace resource_id and resource_type with source")
+		}
+		return fmt.Errorf("unknown field %q", field)
+	}
+	if strings.TrimSpace(l.Name) == "" {
+		return fmt.Errorf("name is required")
+	}
+	switch l.CollectionType {
+	case collectionMovies, collectionTVShows, collectionMixed:
+	default:
+		return fmt.Errorf("collection_type must be movies, tvshows, or mixed")
+	}
+	switch l.Source.Type {
+	case sourceLibrary, sourceCollectionMembers:
+	default:
+		return fmt.Errorf("source.type must be library or collection_members")
+	}
+	if !validSourceID(l.Source.ID) {
+		return fmt.Errorf("source.id must be a single Emby ID")
+	}
+	if f := l.Source.Filter; f != nil {
+		if l.Source.Type != sourceLibrary {
+			return fmt.Errorf("source.filter is only valid with a library source")
+		}
+		if f.queryKey() == "" {
+			return fmt.Errorf("source.filter.type must be tag, genre, studio, or person")
+		}
+		if !validSourceID(f.ID) {
+			return fmt.Errorf("source.filter.id must be a single Emby ID")
+		}
+	}
+	return nil
+}
+
+func validSourceID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, ",|") && strings.TrimSpace(id) == id
 }
 
 func HashNameToID(name string) string {

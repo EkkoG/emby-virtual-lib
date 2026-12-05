@@ -14,7 +14,7 @@ import (
 )
 
 func TestCoverGenerationUpstreamFailures(t *testing.T) {
-	lib := Library{Name: "cover-test-" + t.Name(), ResourceType: "collection", ResourceID: "1"}
+	lib := Library{Name: "cover-test-" + t.Name(), Source: LibrarySource{Type: sourceLibrary, ID: "lib-1", Filter: &SourceFilter{Type: "studio", ID: "studio-1"}}}
 	testLibraries(t, lib)
 	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
 	if err != nil {
@@ -49,6 +49,10 @@ func TestCoverGenerationUpstreamFailures(t *testing.T) {
 					query := r.URL.Query()
 					if got := query.Get("API_KEY"); got != apiKey {
 						t.Error("cover fetch did not use the configured API key")
+					}
+					if query.Get("ParentId") != "lib-1" || query.Get("StudioIds") != "studio-1" ||
+						query.Get("Recursive") != "true" || query.Get("GroupItemsIntoCollections") != "false" {
+						t.Error("cover fetch did not use the configured source")
 					}
 					if query.Get("Limit") != strconv.Itoa(coverCandidateLimit) || query.Get("EnableTotalRecordCount") != "false" ||
 						query.Get("EnableUserData") != "false" || query.Get("EnableImageTypes") != "Primary" {

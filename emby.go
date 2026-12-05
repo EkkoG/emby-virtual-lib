@@ -20,6 +20,8 @@ const (
 	defaultVirtualTypes  = "Movie,Series,Video,Game,MusicAlbum,Episode"
 )
 
+var errSourceFilterConflict = errors.New("request filter conflicts with the virtual library's source filter")
+
 // 获取 userId
 func getUserId(req *http.Request) string {
 	path := req.URL.Path
@@ -125,20 +127,25 @@ func queryValue(query url.Values, key string) string {
 	return ""
 }
 
+func (s LibrarySource) apply(query url.Values) {
+	query.Set("ParentId", s.ID)
+	query.Set("Recursive", strconv.FormatBool(s.Type == sourceLibrary))
+	// Emby can group results into collections whose members are outside the source.
+	query.Set("GroupItemsIntoCollections", "false")
+	if s.Filter != nil {
+		query.Set(s.Filter.queryKey(), s.Filter.ID)
+	}
+}
+
 func getCoverItems(ctx context.Context, lib Library, apiKey string) ([]map[string]interface{}, error) {
 	ctx, cancel := context.WithTimeout(ctx, coverRequestTimeout)
 	defer cancel()
 	query := url.Values{}
-	if lib.GetParamKey() != "" && lib.ResourceID != "" {
-		query.Set(lib.GetParamKey(), lib.ResourceID)
-	}
+	lib.Source.apply(query)
 	query.Set("ImageTypeLimit", "1")
 	query.Set("EnableImages", "true")
 	query.Set("EnableImageTypes", "Primary")
 	query.Set("EnableUserData", "false")
-	if lib.NeedRecursive() {
-		query.Set("Recursive", "true")
-	}
 	query.Set("Limit", strconv.Itoa(coverCandidateLimit))
 	query.Set("EnableTotalRecordCount", "false")
 	query.Set("API_KEY", apiKey)
@@ -173,17 +180,23 @@ func getCoverItems(ctx context.Context, lib Library, apiKey string) ([]map[strin
 
 // The virtual collection supplies the scope. The client still controls the list query.
 var virtualItemQueryParams = []string{
-	"StartIndex", "Limit", "Fields", "Filters", "Recursive", "SearchTerm", "SortBy", "SortOrder",
+	"StartIndex", "Limit", "Fields", "Filters", "SearchTerm", "SortBy", "SortOrder",
 	"IncludeItemTypes", "ExcludeItemTypes", "MediaTypes", "Ids", "ExcludeItemIds", "AnyProviderIdEquals",
 	"TagIds", "GenreIds", "StudioIds", "PersonIds", "Years", "IsFolder", "IsPlayed", "IsFavorite",
 	"EnableImages", "ImageTypeLimit", "EnableImageTypes", "EnableUserData", "EnableTotalRecordCount",
-	"GroupItemsIntoCollections",
 }
 
 func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[string]interface{}, error) {
 	ctx, cancel := context.WithTimeout(originalReq.Context(), virtualLookupTimeout)
 	defer cancel()
 	originalQuery := originalReq.URL.Query()
+	if filter := lib.Source.Filter; filter != nil {
+		for key, values := range originalQuery {
+			if strings.EqualFold(key, filter.queryKey()) && (len(values) != 1 || values[0] != filter.ID) {
+				return nil, errSourceFilterConflict
+			}
+		}
+	}
 	query := url.Values{}
 	for _, key := range virtualItemQueryParams {
 		if value := queryValue(originalQuery, key); value != "" {
@@ -192,34 +205,20 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 	}
 	if query.Get("IncludeItemTypes") == "" {
 		itemTypes := defaultVirtualTypes
-		if defaults == nil {
-			switch lib.CollectionType {
-			case collectionMovies:
-				itemTypes = "Movie"
-			case collectionTVShows:
-				itemTypes = "Series"
-			}
+		switch lib.CollectionType {
+		case collectionMovies:
+			itemTypes = "Movie"
+		case collectionTVShows:
+			itemTypes = "Series"
 		}
 		query.Set("IncludeItemTypes", itemTypes)
-	}
-	if lib.NeedRecursive() && !query.Has("Recursive") {
-		query.Set("Recursive", "true")
-	}
-	// Emby 4.8 can return episodes for a recursive Series query inside a collection.
-	if defaults == nil && lib.ResourceType == "collection" && lib.CollectionType == collectionTVShows &&
-		strings.EqualFold(query.Get("IncludeItemTypes"), "Series") {
-		query.Set("Recursive", "false")
 	}
 	for key, values := range defaults {
 		if !query.Has(key) {
 			query[key] = values
 		}
 	}
-	if key := lib.GetParamKey(); key != "" && lib.ResourceID != "" {
-		query.Set(key, lib.ResourceID)
-	} else {
-		return nil, errors.New("virtual library has no upstream resource")
-	}
+	lib.Source.apply(query)
 
 	headers := http.Header{"Accept": {"application/json"}}
 	setXEmbyParams(query, originalQuery, headers, originalReq.Header)

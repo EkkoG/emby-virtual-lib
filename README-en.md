@@ -26,31 +26,37 @@ hide:
   - playlists
 library:
   - name: All Movies
-    resource_id: 8960
-    resource_type: collection
     collection_type: movies
+    source: {type: collection_members, id: "8960"}
     image: ./images/movie.png
   - name: All TV Shows
-    resource_id: 8961
-    resource_type: collection
     collection_type: tvshows
+    source: {type: collection_members, id: "8961"}
     image: ./images/tv.png
   - name: Tag
-    resource_id: 10247
-    resource_type: tag
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: tag, id: "10247"}
   - name: Genre
-    resource_id: 246
-    resource_type: genre
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: genre, id: "246"}
   - name: Studio
-    resource_id: 10242
-    resource_type: studio
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: studio, id: "10242"}
   - name: Actor
-    resource_id: 10232
-    resource_type: person
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: person, id: "10232"}
 ```
 
 - `emby_server`: Your Emby server address
@@ -59,10 +65,18 @@ library:
 - `hide`: (optional, default: empty) If set, the program will hide the libraries in Emby views.
 - `library`: List of virtual libraries to inject. Each library must include:
   - `name`: Display name of the library (must be unique)
-  - `resource_id`: Resource id, the meaning of id is different according to resource_type
-  - `resource_type`: Resource type, optional values: `collection`, `tag`, `genre`, `studio`, `person`
   - `collection_type`: Required. Use `movies` for movie libraries, `tvshows` for series libraries, or `mixed` for mixed content or lists of episodes.
-  - `image`: Path to the image file for this library (used for custom image service)
+  - `source.type` and `source.id`: Required. Use the ID of an existing Emby library or collection. `library` searches the folders in a native library. `collection_members` reads the direct members of a native collection.
+  - `source.filter`: Optional for `library`. Set the `type` to `tag`, `genre`, `studio`, or `person`. Set `id` to one Emby ID.
+  - `image`: Optional path to a custom cover image.
+
+A TV library shows series by default. Use the original Emby item IDs to open seasons and episodes. Virtual lists and Latest show individual items. Collection grouping is available in native Emby views. A client filter that conflicts with the configured filter gives HTTP 400. Emby can return an empty list when you use `Ids` in a collection query. Use the original Emby item ID to open the item.
+
+### Update an old configuration
+
+Keep each entry's `name`, `collection_type`, and `image`. For `resource_type: collection` and `resource_id: 8960`, use `source: {type: collection_members, id: "8960"}`. For `resource_type: tag` and `resource_id: 10247`, use a `library` source with the verified native library ID and `filter: {type: tag, id: "10247"}`. Use the same steps for a genre, studio, or person filter.
+
+Update the configuration when you update the image. The proxy rejects the old resource fields at startup. To roll back, use the previous image and its configuration.
 
 ## Build & Run
 

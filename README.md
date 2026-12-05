@@ -26,31 +26,37 @@ hide:
   - playlists
 library:
   - name: 所有电影
-    resource_id: 8960
-    resource_type: collection
     collection_type: movies
+    source: {type: collection_members, id: "8960"}
     image: ./images/movie.png
   - name: 所有电视剧
-    resource_id: 8961
-    resource_type: collection
     collection_type: tvshows
+    source: {type: collection_members, id: "8961"}
     image: ./images/tv.png
   - name: 标签
-    resource_id: 10247
-    resource_type: tag
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: tag, id: "10247"}
   - name: 类型
-    resource_id: 246
-    resource_type: genre
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: genre, id: "246"}
   - name: 工作室
-    resource_id: 10242
-    resource_type: studio
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: studio, id: "10242"}
   - name: 演员
-    resource_id: 10232
-    resource_type: person
     collection_type: mixed
+    source:
+      type: library
+      id: "12345"
+      filter: {type: person, id: "10232"}
 ```
 
 - `emby_server`：你的 Emby 服务器地址
@@ -59,10 +65,18 @@ library:
 - `hide`：（可选，默认空）如果希望隐藏某些媒体库，则可以设置该选项
 - `library`：要注入的虚拟媒体库列表，每个库需包含：
   - `name`：媒体库显示名称, 须唯一
-  - `resource_id`：资源 id，根据 resource_type 不同，id 的含义不同
-  - `resource_type`：资源类型，可选值为 `collection`、`tag`、`genre`、`studio`、`person`
   - `collection_type`：必填。电影库用 `movies`，剧集库用 `tvshows`，混合内容或直接列出分集的库用 `mixed`。
-  - `image`：该库的图片文件路径（用于自定义图片服务）
+  - `source.type` 和 `source.id`：必填，填入 Emby 中现有的库或合集 ID。`library` 递归查询原生库。`collection_members` 只读取原生合集的直接成员。
+  - `source.filter`：仅 `library` 可以设置。填写筛选的 `type` 和单个 Emby `id`。类型包括 `tag`、`genre`、`studio` 和 `person`。
+  - `image`：自定义封面路径，可省略。
+
+电视剧入口默认显示整部剧，使用原条目 ID 打开季和分集。虚拟列表及「最新添加」始终展开条目。原生 Emby 入口继续支持合集分组。客户端在虚拟库中选择与配置冲突的同类筛选时会收到 HTTP 400。Emby 在限定合集范围后用 `Ids` 查成员可能返回空，单条详情仍使用原条目 ID。
+
+### 从旧配置迁移
+
+保持每个入口的 `name`、`collection_type` 和 `image`。原 `resource_type: collection` 和 `resource_id: 8960` 改为 `source: {type: collection_members, id: "8960"}`。原 `resource_type: tag` 和 `resource_id: 10247` 改为填写上例中 `source.type: library`、经核对的原生库 ID 和 `source.filter: {type: tag, id: "10247"}`。流派、工作室和演员使用同样的配置方式。
+
+升级镜像时同时更换配置，启动时会拒绝旧资源字段。回退时使用旧镜像及对应的旧配置。
 
 ## 构建与运行
 
