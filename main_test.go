@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -343,6 +344,11 @@ func TestVirtualLibraryMetadataUsesConfiguredType(t *testing.T) {
 		{Name: "Movies", CollectionType: collectionMovies},
 		{Name: "Mixed", CollectionType: collectionMixed},
 	}
+	wantSubviews := [][]string{
+		{"series", "studios", "genres", "episodes", "series", "folders"},
+		{"movies", "folders"},
+		{"folders"},
+	}
 	testLibraries(t, libs...)
 	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/Views") {
@@ -374,8 +380,11 @@ func TestVirtualLibraryMetadataUsesConfiguredType(t *testing.T) {
 				t.Errorf("incorrect type for %s: %v", lib.Name, value)
 			}
 		}
-		if (len(item.Subviews) > 0) != (lib.CollectionType == collectionTVShows) {
-			t.Errorf("incorrect subviews for %s: %v", lib.Name, item.Subviews)
+		if item.Subviews == nil || !slices.Equal(item.Subviews, wantSubviews[i]) {
+			t.Errorf("Subviews for %s = %#v, want %v", lib.Name, item.Subviews, wantSubviews[i])
+		}
+		if views.Items[i].Subviews != nil {
+			t.Errorf("unexpected Subviews in library view for %s: %v", lib.Name, views.Items[i].Subviews)
 		}
 	}
 }

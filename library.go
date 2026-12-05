@@ -50,15 +50,7 @@ func hookDetailIntro(resp *http.Response) error {
     },
     "BackdropImageTags": [],
     "LockedFields": [],
-    "LockData": false,
-    "Subviews": [
-        "series",
-        "studios",
-        "genres",
-        "episodes",
-        "series",
-        "folders"
-    ]
+    "LockData": false
 }`
 	// get id after Items/
 	components := strings.Split(resp.Request.URL.Path, "/")
@@ -77,6 +69,14 @@ func hookDetailIntro(resp *http.Response) error {
 	data["Name"] = lib.Name
 	data["Id"] = id
 	setVirtualCollectionType(data, lib.CollectionType)
+	switch lib.CollectionType {
+	case collectionMovies:
+		data["Subviews"] = []string{"movies", "folders"}
+	case collectionTVShows:
+		data["Subviews"] = []string{"series", "studios", "genres", "episodes", "series", "folders"}
+	default:
+		data["Subviews"] = []string{"folders"}
+	}
 	data["ImageTags"] = map[string]string{
 		"Primary": id,
 	}
@@ -91,9 +91,6 @@ func setVirtualCollectionType(item map[string]interface{}, collectionType string
 	// Emby does not set CollectionType for mixed libraries.
 	if collectionType != collectionMixed {
 		item["CollectionType"] = collectionType
-	}
-	if collectionType != collectionTVShows {
-		delete(item, "Subviews")
 	}
 }
 
