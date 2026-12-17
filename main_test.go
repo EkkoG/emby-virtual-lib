@@ -756,3 +756,102 @@ func TestVirtualResourceResponseBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestFavoriteFilterVirtualLibrary(t *testing.T) {
+	// 1. Config validation
+	validCases := []Library{
+		{Name: "Fav Default", CollectionType: collectionMovies, Source: LibrarySource{Type: sourceLibrary, ID: "13256", Filter: &SourceFilter{Type: filterFavorite}}},
+		{Name: "Fav True", CollectionType: collectionMovies, Source: LibrarySource{Type: sourceLibrary, ID: "13256", Filter: &SourceFilter{Type: filterFavorite, ID: "true"}}},
+		{Name: "Fav False", CollectionType: collectionMovies, Source: LibrarySource{Type: sourceLibrary, ID: "13256", Filter: &SourceFilter{Type: filterFavorite, ID: "false"}}},
+	}
+	for _, lib := range validCases {
+		if err := lib.validate(); err != nil {
+			t.Fatalf("expected valid favorite library %q, got error: %v", lib.Name, err)
+		}
+	}
+	invalid := Library{Name: "Fav Bad", CollectionType: collectionMovies, Source: LibrarySource{Type: sourceLibrary, ID: "13256", Filter: &SourceFilter{Type: filterFavorite, ID: "123"}}}
+	if err := invalid.validate(); err == nil {
+		t.Fatal("expected error for invalid favorite filter id")
+	}
+
+	// 2. Per-user items, latest (no IsPlayed=false), conflict, and cover lookup (no IsFavorite)
+	lib := validCases[0]
+	testLibraries(t, lib)
+	vid := HashNameToID(lib.Name)
+
+	var seenUserA, seenUserB, seenLatest, seenCover bool
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/emby/Users/userA/Items") && q.Get("ParentId") == "13256":
+			if q.Get("IsFavorite") != "true" || q.Get("Recursive") != "true" {
+				t.Errorf("userA query = %v, want IsFavorite=true & Recursive=true", q)
+			}
+			if q.Get("SortBy") != "" && q.Get("IsPlayed") == "false" {
+				t.Errorf("favorite latest should not default IsPlayed=false: %v", q)
+			}
+			if q.Get("SortBy") != "" {
+				seenLatest = true
+			} else {
+				seenUserA = true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"Items":[{"Id":"favA1","Name":"User A Fav"}],"TotalRecordCount":1}`)
+		case strings.HasPrefix(r.URL.Path, "/emby/Users/userB/Items") && q.Get("ParentId") == "13256":
+			if q.Get("IsFavorite") != "true" {
+				t.Errorf("userB query = %v, want IsFavorite=true", q)
+			}
+			seenUserB = true
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"Items":[{"Id":"favB1","Name":"User B Fav"}],"TotalRecordCount":1}`)
+		case r.URL.Path == "/emby/Items" && q.Get("ParentId") == "13256":
+			if q.Has("IsFavorite") {
+				t.Errorf("global cover query must not include IsFavorite: %v", q)
+			}
+			seenCover = true
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"Items":[{"Id":"m1","Name":"Cover Movie"}]}`)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"Items":[],"TotalRecordCount":0}`)
+		}
+	})
+
+	// User A list
+	recA := httptest.NewRecorder()
+	proxy.ServeHTTP(recA, httptest.NewRequest("GET", "/emby/Users/userA/Items?ParentId="+vid, nil))
+	if recA.Code != 200 || !strings.Contains(recA.Body.String(), "favA1") {
+		t.Fatalf("userA response = %d %s", recA.Code, recA.Body.String())
+	}
+
+	// User B list (strictly isolated)
+	recB := httptest.NewRecorder()
+	proxy.ServeHTTP(recB, httptest.NewRequest("GET", "/emby/Users/userB/Items?ParentId="+vid, nil))
+	if recB.Code != 200 || !strings.Contains(recB.Body.String(), "favB1") {
+		t.Fatalf("userB response = %d %s", recB.Code, recB.Body.String())
+	}
+
+	// Latest route (should not inject IsPlayed=false)
+	recL := httptest.NewRecorder()
+	proxy.ServeHTTP(recL, httptest.NewRequest("GET", "/emby/Users/userA/Items/Latest?ParentId="+vid, nil))
+	if recL.Code != 200 {
+		t.Fatalf("latest response = %d %s", recL.Code, recL.Body.String())
+	}
+
+	// Conflict query (?IsFavorite=false)
+	recC := httptest.NewRecorder()
+	proxy.ServeHTTP(recC, httptest.NewRequest("GET", "/emby/Users/userA/Items?ParentId="+vid+"&IsFavorite=false", nil))
+	if recC.Code != http.StatusBadRequest {
+		t.Fatalf("conflict response = %d %s, want 400", recC.Code, recC.Body.String())
+	}
+
+	// Cover items lookup (global /emby/Items without IsFavorite)
+	coverItems, err := getCoverItems(context.Background(), lib, "testkey")
+	if err != nil || len(coverItems) != 1 {
+		t.Fatalf("getCoverItems err=%v len=%d", err, len(coverItems))
+	}
+
+	if !seenUserA || !seenUserB || !seenLatest || !seenCover {
+		t.Fatalf("missing expected upstream calls: userA=%v userB=%v latest=%v cover=%v", seenUserA, seenUserB, seenLatest, seenCover)
+	}
+}

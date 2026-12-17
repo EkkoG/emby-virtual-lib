@@ -46,3 +46,9 @@ library:
       type: library
       id: "12345"
       filter: {type: person, id: "10232"}
+  - name: My Favorites
+    collection_type: movies
+    source:
+      type: library
+      id: "12345"
+      filter: {type: favorite}

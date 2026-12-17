@@ -133,7 +133,7 @@ func (s LibrarySource) apply(query url.Values) {
 	// Emby can group results into collections whose members are outside the source.
 	query.Set("GroupItemsIntoCollections", "false")
 	if s.Filter != nil {
-		query.Set(s.Filter.queryKey(), s.Filter.ID)
+		query.Set(s.Filter.queryKey(), s.Filter.queryValue())
 	}
 }
 
@@ -142,6 +142,10 @@ func getCoverItems(ctx context.Context, lib Library, apiKey string) ([]map[strin
 	defer cancel()
 	query := url.Values{}
 	lib.Source.apply(query)
+	if lib.Source.Filter != nil && lib.Source.Filter.Type == filterFavorite {
+		// Global /emby/Items cover lookup has no user context, so drop user-scoped IsFavorite.
+		query.Del("IsFavorite")
+	}
 	query.Set("ImageTypeLimit", "1")
 	query.Set("EnableImages", "true")
 	query.Set("EnableImageTypes", "Primary")
@@ -191,9 +195,13 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 	defer cancel()
 	originalQuery := originalReq.URL.Query()
 	if filter := lib.Source.Filter; filter != nil {
+		wantVal := filter.queryValue()
 		for key, values := range originalQuery {
-			if strings.EqualFold(key, filter.queryKey()) && (len(values) != 1 || values[0] != filter.ID) {
-				return nil, errSourceFilterConflict
+			if strings.EqualFold(key, filter.queryKey()) {
+				match := len(values) == 1 && (values[0] == wantVal || (filter.Type == filterFavorite && strings.EqualFold(values[0], wantVal)))
+				if !match {
+					return nil, errSourceFilterConflict
+				}
 			}
 		}
 	}

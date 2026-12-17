@@ -157,7 +157,9 @@ func respondVirtualItems(resp *http.Response, lib Library, latest bool) error {
 		defaults = url.Values{
 			"SortBy":    {"DateLastContentAdded,DateCreated,SortName"},
 			"SortOrder": {"Descending"},
-			"IsPlayed":  {"false"},
+		}
+		if lib.Source.Filter == nil || lib.Source.Filter.Type != filterFavorite {
+			defaults.Set("IsPlayed", "false")
 		}
 	}
 	data, lookupErr := getItems(lib, resp.Request, defaults)
