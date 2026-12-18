@@ -154,12 +154,13 @@ func respondVirtualItems(resp *http.Response, lib Library, latest bool) error {
 	var defaults url.Values
 	if latest {
 		fields["route"] = "latest"
-		defaults = url.Values{
-			"SortBy":    {"DateLastContentAdded,DateCreated,SortName"},
-			"SortOrder": {"Descending"},
-		}
-		if lib.Source.Filter == nil || lib.Source.Filter.Type != filterFavorite {
-			defaults.Set("IsPlayed", "false")
+		defaults = url.Values{}
+		if lib.Source.Type != sourceDailyPicks {
+			defaults.Set("SortBy", "DateLastContentAdded,DateCreated,SortName")
+			defaults.Set("SortOrder", "Descending")
+			if lib.Source.Filter == nil || lib.Source.Filter.Type != filterFavorite {
+				defaults.Set("IsPlayed", "false")
+			}
 		}
 	}
 	data, lookupErr := getItems(lib, resp.Request, defaults)

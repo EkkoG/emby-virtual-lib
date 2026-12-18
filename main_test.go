@@ -855,3 +855,97 @@ func TestFavoriteFilterVirtualLibrary(t *testing.T) {
 		t.Fatalf("missing expected upstream calls: userA=%v userB=%v latest=%v cover=%v", seenUserA, seenUserB, seenLatest, seenCover)
 	}
 }
+
+func TestDailyPicksVirtualLibrary(t *testing.T) {
+	lib := Library{
+		Name:           "为你推荐",
+		CollectionType: collectionMixed,
+		Source:         LibrarySource{Type: sourceDailyPicks, ID: "today001"},
+	}
+	if err := lib.validate(); err != nil {
+		t.Fatalf("expected valid daily_picks library, got %v", err)
+	}
+	invalid := Library{
+		Name:           "Bad Daily",
+		CollectionType: collectionMixed,
+		Source:         LibrarySource{Type: sourceDailyPicks, ID: "today001", Filter: &SourceFilter{Type: filterFavorite}},
+	}
+	if err := invalid.validate(); err == nil {
+		t.Fatal("expected error for filter on daily_picks source")
+	}
+
+	// Reset cache before test
+	dailyPicksCacheMu.Lock()
+	dailyPicksCache = map[string]dailyPicksCacheEntry{}
+	dailyPicksCacheMu.Unlock()
+
+	testLibraries(t, lib)
+	config.EmbyApiKey = "test-api-key"
+	vid := HashNameToID(lib.Name)
+
+	var seenPickA, seenPickB, seenCoverPick bool
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/emby/DailyPicks/UserPicks":
+			switch q.Get("UserId") {
+			case "userA":
+				seenPickA = true
+				io.WriteString(w, `{"RuleId":"today001","UserId":"userA","Personalized":true,"ItemIds":["20","10"]}`)
+			case "userB":
+				seenPickB = true
+				io.WriteString(w, `{"RuleId":"today001","UserId":"userB","Personalized":true,"ItemIds":["30"]}`)
+			default:
+				seenCoverPick = true
+				io.WriteString(w, `{"RuleId":"today001","Personalized":false,"ItemIds":["10","20"]}`)
+			}
+		case r.URL.Path == "/emby/Users/userA/Items" && q.Get("Ids") == "20,10":
+			// Return intentionally reversed order [10, 20] to verify rank preservation [20, 10]
+			io.WriteString(w, `{"Items":[{"Id":"10","Name":"Movie 10"},{"Id":"20","Name":"Series 20"}],"TotalRecordCount":2}`)
+		case r.URL.Path == "/emby/Users/userB/Items" && q.Get("Ids") == "30":
+			io.WriteString(w, `{"Items":[{"Id":"30","Name":"Movie 30"}],"TotalRecordCount":1}`)
+		case r.URL.Path == "/emby/Items" && q.Get("Ids") == "10,20":
+			io.WriteString(w, `{"Items":[{"Id":"10","Name":"Cover 10"},{"Id":"20","Name":"Cover 20"}]}`)
+		default:
+			io.WriteString(w, `{"Items":[],"TotalRecordCount":0}`)
+		}
+	})
+
+	// User A gets [20, 10] in exact personalized rank order
+	recA := httptest.NewRecorder()
+	proxy.ServeHTTP(recA, httptest.NewRequest("GET", "/emby/Users/userA/Items?ParentId="+vid, nil))
+	if recA.Code != 200 {
+		t.Fatalf("userA status = %d %s", recA.Code, recA.Body.String())
+	}
+	var respA struct {
+		Items []struct{ Id string }
+	}
+	if err := json.Unmarshal(recA.Body.Bytes(), &respA); err != nil || len(respA.Items) != 2 || respA.Items[0].Id != "20" || respA.Items[1].Id != "10" {
+		t.Fatalf("userA expected ranked [20, 10], got %s", recA.Body.String())
+	}
+
+	// User B gets strictly isolated [30]
+	recB := httptest.NewRecorder()
+	proxy.ServeHTTP(recB, httptest.NewRequest("GET", "/emby/Users/userB/Items?ParentId="+vid, nil))
+	if recB.Code != 200 || !strings.Contains(recB.Body.String(), `"Id":"30"`) || strings.Contains(recB.Body.String(), `"Id":"20"`) {
+		t.Fatalf("userB response = %d %s", recB.Code, recB.Body.String())
+	}
+
+	// Latest route returns personalized items without IsPlayed=false
+	recL := httptest.NewRecorder()
+	proxy.ServeHTTP(recL, httptest.NewRequest("GET", "/emby/Users/userA/Items/Latest?ParentId="+vid, nil))
+	if recL.Code != 200 || !strings.Contains(recL.Body.String(), `"Id":"20"`) {
+		t.Fatalf("latest response = %d %s", recL.Code, recL.Body.String())
+	}
+
+	// Cover items lookup uses public picks (empty UserId)
+	coverItems, err := getCoverItems(context.Background(), lib, "test-api-key")
+	if err != nil || len(coverItems) != 2 {
+		t.Fatalf("getCoverItems err=%v len=%d", err, len(coverItems))
+	}
+
+	if !seenPickA || !seenPickB || !seenCoverPick {
+		t.Fatalf("missing expected daily_picks calls: A=%v B=%v cover=%v", seenPickA, seenPickB, seenCoverPick)
+	}
+}

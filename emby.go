@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,8 +18,106 @@ const (
 	virtualLookupTimeout = 5 * time.Second
 	coverRequestTimeout  = 15 * time.Second
 	coverCandidateLimit  = 100
+	dailyPicksCacheTTL   = 60 * time.Second
 	defaultVirtualTypes  = "Movie,Series,Video,Game,MusicAlbum,Episode"
 )
+
+type dailyPicksCacheEntry struct {
+	ids       []string
+	expiresAt time.Time
+}
+
+var (
+	dailyPicksCacheMu sync.Mutex
+	dailyPicksCache   = map[string]dailyPicksCacheEntry{}
+)
+
+func fetchDailyPicksIDs(ctx context.Context, ruleID, userID, apiKey string) ([]string, error) {
+	cacheKey := ruleID + "|" + strings.ToLower(strings.TrimSpace(userID))
+	now := time.Now()
+	dailyPicksCacheMu.Lock()
+	if entry, ok := dailyPicksCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+		ids := append([]string(nil), entry.ids...)
+		dailyPicksCacheMu.Unlock()
+		return ids, nil
+	}
+	dailyPicksCacheMu.Unlock()
+
+	query := url.Values{}
+	query.Set("RuleId", ruleID)
+	if strings.TrimSpace(userID) != "" {
+		query.Set("UserId", userID)
+	}
+	if apiKey != "" {
+		query.Set("API_KEY", apiKey)
+	}
+	headers := http.Header{"Accept": {"application/json"}}
+	data, err := doGetJSON(ctx, embyURL("/emby/DailyPicks/UserPicks", ""), query, headers, nil)
+	if err != nil {
+		return nil, err
+	}
+	rawIDs, _ := data["ItemIds"].([]interface{})
+	ids := make([]string, 0, len(rawIDs))
+	for _, raw := range rawIDs {
+		switch v := raw.(type) {
+		case string:
+			if s := strings.TrimSpace(v); s != "" {
+				ids = append(ids, s)
+			}
+		case json.Number:
+			if s := strings.TrimSpace(v.String()); s != "" {
+				ids = append(ids, s)
+			}
+		}
+	}
+	if len(ids) > 0 {
+		dailyPicksCacheMu.Lock()
+		dailyPicksCache[cacheKey] = dailyPicksCacheEntry{
+			ids:       append([]string(nil), ids...),
+			expiresAt: time.Now().Add(dailyPicksCacheTTL),
+		}
+		dailyPicksCacheMu.Unlock()
+	}
+	return ids, nil
+}
+
+func reorderItemsByIDs(items []interface{}, orderIDs []string) []interface{} {
+	if len(items) <= 1 || len(orderIDs) == 0 {
+		return items
+	}
+	rank := make(map[string]int, len(orderIDs))
+	for i, id := range orderIDs {
+		if _, exists := rank[id]; !exists {
+			rank[id] = i
+		}
+	}
+	ordered := make([]interface{}, len(items))
+	copy(ordered, items)
+	// Insertion sort preserves relative order for any unranked items and is fast for <= 200 items.
+	for i := 1; i < len(ordered); i++ {
+		cur := ordered[i]
+		curRank := itemRank(cur, rank)
+		j := i - 1
+		for j >= 0 && itemRank(ordered[j], rank) > curRank {
+			ordered[j+1] = ordered[j]
+			j--
+		}
+		ordered[j+1] = cur
+	}
+	return ordered
+}
+
+func itemRank(raw interface{}, rank map[string]int) int {
+	m, ok := raw.(map[string]interface{})
+	if !ok {
+		return len(rank) + 1
+	}
+	id, _ := m["Id"].(string)
+	if r, ok := rank[id]; ok {
+		return r
+	}
+	return len(rank) + 1
+}
 
 var errSourceFilterConflict = errors.New("request filter conflicts with the virtual library's source filter")
 
@@ -141,10 +240,23 @@ func getCoverItems(ctx context.Context, lib Library, apiKey string) ([]map[strin
 	ctx, cancel := context.WithTimeout(ctx, coverRequestTimeout)
 	defer cancel()
 	query := url.Values{}
-	lib.Source.apply(query)
-	if lib.Source.Filter != nil && lib.Source.Filter.Type == filterFavorite {
-		// Global /emby/Items cover lookup has no user context, so drop user-scoped IsFavorite.
-		query.Del("IsFavorite")
+	if lib.Source.Type == sourceDailyPicks {
+		ids, err := fetchDailyPicksIDs(ctx, lib.Source.ID, "", apiKey)
+		if err != nil {
+			return nil, fmt.Errorf("fetch daily picks cover ids: %w", err)
+		}
+		if len(ids) == 0 {
+			return []map[string]interface{}{}, nil
+		}
+		query.Set("Ids", strings.Join(ids, ","))
+		query.Set("Recursive", "true")
+		query.Set("GroupItemsIntoCollections", "false")
+	} else {
+		lib.Source.apply(query)
+		if lib.Source.Filter != nil && lib.Source.Filter.Type == filterFavorite {
+			// Global /emby/Items cover lookup has no user context, so drop user-scoped IsFavorite.
+			query.Del("IsFavorite")
+		}
 	}
 	query.Set("ImageTypeLimit", "1")
 	query.Set("EnableImages", "true")
@@ -226,7 +338,53 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 			query[key] = values
 		}
 	}
-	lib.Source.apply(query)
+
+	var dailyOrderIDs []string
+	if lib.Source.Type == sourceDailyPicks {
+		ids, err := fetchDailyPicksIDs(ctx, lib.Source.ID, getUserId(originalReq), config.EmbyApiKey)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			var status *upstreamStatusError
+			if errors.As(err, &status) {
+				return nil, status
+			}
+			return nil, errors.New("failed to fetch daily picks ids")
+		}
+		if len(ids) == 0 {
+			return map[string]interface{}{
+				"Items":            []interface{}{},
+				"TotalRecordCount": 0,
+			}, nil
+		}
+		if reqIDs := query.Get("Ids"); reqIDs != "" {
+			allowed := make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				allowed[id] = struct{}{}
+			}
+			filtered := make([]string, 0)
+			for _, raw := range strings.Split(reqIDs, ",") {
+				id := strings.TrimSpace(raw)
+				if _, ok := allowed[id]; ok {
+					filtered = append(filtered, id)
+				}
+			}
+			if len(filtered) == 0 {
+				return map[string]interface{}{
+					"Items":            []interface{}{},
+					"TotalRecordCount": 0,
+				}, nil
+			}
+			ids = filtered
+		}
+		dailyOrderIDs = ids
+		query.Set("Ids", strings.Join(ids, ","))
+		query.Set("Recursive", "true")
+		query.Set("GroupItemsIntoCollections", "false")
+	} else {
+		lib.Source.apply(query)
+	}
 
 	headers := http.Header{"Accept": {"application/json"}}
 	setXEmbyParams(query, originalQuery, headers, originalReq.Header)
@@ -256,6 +414,9 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 		if _, ok := item.(map[string]interface{}); !ok {
 			return nil, errors.New("invalid item in virtual library list")
 		}
+	}
+	if len(dailyOrderIDs) > 0 && queryValue(originalQuery, "SortBy") == "" {
+		data["Items"] = reorderItemsByIDs(items, dailyOrderIDs)
 	}
 	return data, nil
 }

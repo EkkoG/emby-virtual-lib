@@ -44,6 +44,7 @@ const (
 
 	sourceLibrary           = "library"
 	sourceCollectionMembers = "collection_members"
+	sourceDailyPicks        = "daily_picks"
 
 	filterFavorite = "favorite"
 )
@@ -115,9 +116,9 @@ func (l Library) validate() error {
 		return fmt.Errorf("collection_type must be movies, tvshows, or mixed")
 	}
 	switch l.Source.Type {
-	case sourceLibrary, sourceCollectionMembers:
+	case sourceLibrary, sourceCollectionMembers, sourceDailyPicks:
 	default:
-		return fmt.Errorf("source.type must be library or collection_members")
+		return fmt.Errorf("source.type must be library, collection_members, or daily_picks")
 	}
 	if !validSourceID(l.Source.ID) {
 		return fmt.Errorf("source.id must be a single Emby ID")
