@@ -45,8 +45,6 @@ const (
 	sourceLibrary           = "library"
 	sourceCollectionMembers = "collection_members"
 	sourceDailyPicks        = "daily_picks"
-
-	filterFavorite = "favorite"
 )
 
 func (f SourceFilter) queryKey() string {
@@ -59,22 +57,9 @@ func (f SourceFilter) queryKey() string {
 		return "StudioIds"
 	case "person":
 		return "PersonIds"
-	case filterFavorite:
-		return "IsFavorite"
 	default:
 		return ""
 	}
-}
-
-func (f SourceFilter) queryValue() string {
-	if f.Type == filterFavorite {
-		v := strings.ToLower(strings.TrimSpace(f.ID))
-		if v == "" {
-			return "true"
-		}
-		return v
-	}
-	return f.ID
 }
 
 var config Config
@@ -128,14 +113,9 @@ func (l Library) validate() error {
 			return fmt.Errorf("source.filter is only valid with a library source")
 		}
 		if f.queryKey() == "" {
-			return fmt.Errorf("source.filter.type must be tag, genre, studio, person, or favorite")
+			return fmt.Errorf("source.filter.type must be tag, genre, studio, or person")
 		}
-		if f.Type == filterFavorite {
-			v := strings.ToLower(strings.TrimSpace(f.ID))
-			if v != "" && v != "true" && v != "false" {
-				return fmt.Errorf("source.filter.id must be empty, true, or false for favorite filter")
-			}
-		} else if !validSourceID(f.ID) {
+		if !validSourceID(f.ID) {
 			return fmt.Errorf("source.filter.id must be a single Emby ID")
 		}
 	}
