@@ -340,7 +340,6 @@ func hookViews(resp *http.Response) error {
 	visible := make([]json.RawMessage, 0, len(items))
 	hideAll := slices.Contains(config.Hide, "all")
 	directViews := hookViewsRe.MatchString(resp.Request.URL.Path) || hookSectionViewsRe.MatchString(resp.Request.URL.Path)
-	page, hasPage := resp.Request.Context().Value(sectionViewsPageKey{}).(sectionViewsPage)
 	for _, item := range items {
 		var view struct {
 			Type           string
@@ -369,9 +368,11 @@ func hookViews(resp *http.Response) error {
 	if len(viewLibs) > 0 && serverID == "" {
 		return nil
 	}
-	if !hasPage && len(visible) == len(items) && len(viewLibs) == 0 {
+	if len(visible) == len(items) && len(viewLibs) == 0 {
 		return nil
 	}
+	// Emby 4.10 ignores StartIndex/Limit on userviews sections (smalllibrarytiles, etc.)
+	// and Web UI never requests a second page; always return the complete combined list.
 	combined := make([]json.RawMessage, 0, len(viewLibs)+len(visible))
 	for _, lib := range viewLibs {
 		encoded, err := buildVirtualCollectionFolderJSON(collectionFolderTemplate, lib, serverID)
@@ -381,25 +382,12 @@ func hookViews(resp *http.Response) error {
 		combined = append(combined, encoded)
 	}
 	combined = append(combined, visible...)
-	total := len(combined)
-	result := combined
-	if hasPage {
-		start := page.startIndex
-		if start > total {
-			start = total
-		}
-		end := total
-		if page.hasLimit && page.limit < end-start {
-			end = start + page.limit
-		}
-		result = combined[start:end]
-	}
-	data["Items"], err = json.Marshal(result)
+	data["Items"], err = json.Marshal(combined)
 	if err != nil {
 		return err
 	}
 	if _, ok := data["TotalRecordCount"]; ok {
-		data["TotalRecordCount"] = json.RawMessage(strconv.Itoa(total))
+		data["TotalRecordCount"] = json.RawMessage(strconv.Itoa(len(combined)))
 	}
 	newBody, err := json.Marshal(data)
 	if err != nil {

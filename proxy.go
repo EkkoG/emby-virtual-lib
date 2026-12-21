@@ -48,22 +48,6 @@ var responseHooks = []ResponseHook{
 
 type upstreamStartKey struct{}
 
-type sectionViewsPageKey struct{}
-
-type sectionViewsPage struct {
-	startIndex int
-	hasLimit   bool
-	limit      int
-}
-
-func deleteQueryKeyFold(query url.Values, target string) {
-	for k := range query {
-		if strings.EqualFold(k, target) {
-			delete(query, k)
-		}
-	}
-}
-
 func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
@@ -80,29 +64,6 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 			} else if m := hookSectionLatestRe.FindStringSubmatch(req.URL.Path); len(m) == 2 {
 				if _, ok := libraryMap[m[1]]; ok {
 					*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
-				}
-			} else if hookSectionViewsRe.MatchString(req.URL.Path) && (hasViewLibraries() || len(config.Hide) > 0) {
-				q := req.URL.Query()
-				page := sectionViewsPage{}
-				stripped := false
-				if rawStart := queryValue(q, "StartIndex"); rawStart != "" {
-					if n, err := strconv.Atoi(rawStart); err == nil && n > 0 {
-						page.startIndex = n
-					}
-					deleteQueryKeyFold(q, "StartIndex")
-					stripped = true
-				}
-				if rawLimit := queryValue(q, "Limit"); rawLimit != "" {
-					if n, err := strconv.Atoi(rawLimit); err == nil && n >= 0 {
-						page.hasLimit = true
-						page.limit = n
-					}
-					deleteQueryKeyFold(q, "Limit")
-					stripped = true
-				}
-				if stripped {
-					req.URL.RawQuery = q.Encode()
-					*req = *req.WithContext(context.WithValue(req.Context(), sectionViewsPageKey{}, page))
 				}
 			}
 		}

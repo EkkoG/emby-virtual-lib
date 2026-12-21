@@ -939,10 +939,7 @@ func TestEmby410HomeSectionsAndSectionItems(t *testing.T) {
 			]`)
 		case strings.EqualFold(r.URL.Path, "/emby/Users/userA/Sections/smalllibrarytiles/Items") ||
 			strings.EqualFold(r.URL.Path, "/emby/Users/userA/Sections/userviews/Items"):
-			// Proxy must strip StartIndex/Limit for exact combined pagination.
-			if q.Has("StartIndex") || q.Has("Limit") {
-				t.Errorf("expected StartIndex/Limit stripped upstream for section views, got %s", r.URL.RawQuery)
-			}
+			// Emby 4.10 ignores StartIndex/Limit on userviews sections and always returns all user views.
 			io.WriteString(w, `{"Items":[
 				{"Id":"4","Name":"华语电影","Type":"CollectionFolder","CollectionType":"movies","ServerId":"srv410"},
 				{"Id":"1241","Name":"国产剧","Type":"CollectionFolder","CollectionType":"tvshows","ServerId":"srv410"},
@@ -998,13 +995,13 @@ func TestEmby410HomeSectionsAndSectionItems(t *testing.T) {
 			}
 		}
 	}
-	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=0&Limit=3", []string{forYouID, scifiID, "1241"}, 5)
-	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=3&Limit=3", []string{"1242", "1243"}, 5)
-	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=10&Limit=3", []string{}, 5)
-	// Overflow-safe Limit=MaxInt must not panic
-	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=1&Limit=9223372036854775807", []string{scifiID, "1241", "1242", "1243"}, 5)
+	// 1. Sections/smalllibrarytiles/Items returns ALL combined libraries (2 virtual + 3 visible native = 5)
+	// even when Emby 4.10 Web UI sends ?Limit=3 or ?Limit=16, matching Emby 4.10 native behavior.
+	allFive := []string{forYouID, scifiID, "1241", "1242", "1243"}
+	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=0&Limit=3", allFive, 5)
+	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?Limit=16", allFive, 5)
 	// Case-insensitive + userviews section ID
-	checkTilesPage("/emby/users/userA/sections/userviews/items?Limit=2", []string{forYouID, scifiID}, 5)
+	checkTilesPage("/emby/users/userA/sections/userviews/items?Limit=2", allFive, 5)
 
 	// 2. HomeSections injects virtual latestmedia sections, hides movies via ParentItem fallback,
 	// clones template fields, and honors header language (X-Emby-Language / Accept-Language).
