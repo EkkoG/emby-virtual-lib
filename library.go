@@ -171,6 +171,21 @@ func respondVirtualItems(resp *http.Response, lib Library, routeLabel string, la
 			defaults.Set("SortOrder", "Descending")
 			defaults.Set("IsPlayed", "false")
 		}
+		if routeLabel == "section_latest" && lib.HomeSection != nil {
+			hs := lib.HomeSection
+			if hs.SortBy != "" {
+				defaults.Set("SortBy", hs.SortBy)
+				if strings.EqualFold(hs.SortBy, "Random") && hs.SortOrder == "" {
+					defaults.Del("SortOrder")
+				}
+			}
+			if hs.SortOrder != "" {
+				defaults.Set("SortOrder", hs.SortOrder)
+			}
+			if hs.IsPlayed != nil {
+				defaults.Set("IsPlayed", strconv.FormatBool(*hs.IsPlayed))
+			}
+		}
 	}
 	data, lookupErr := getItems(lib, resp.Request, defaults)
 	rewriteStart := time.Now()
@@ -286,7 +301,13 @@ const collectionFolderTemplate = `{
 }`
 
 func hookViews(resp *http.Response) error {
-	if resp.StatusCode != http.StatusOK || len(config.Library) == 0 && len(config.Hide) == 0 {
+	viewLibs := make([]Library, 0, len(config.Library))
+	for _, lib := range config.Library {
+		if lib.showInViews() {
+			viewLibs = append(viewLibs, lib)
+		}
+	}
+	if resp.StatusCode != http.StatusOK || len(viewLibs) == 0 && len(config.Hide) == 0 {
 		return nil
 	}
 	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
@@ -345,14 +366,14 @@ func hookViews(resp *http.Response) error {
 			visible = append(visible, item)
 		}
 	}
-	if len(config.Library) > 0 && serverID == "" {
+	if len(viewLibs) > 0 && serverID == "" {
 		return nil
 	}
-	if !hasPage && len(visible) == len(items) && len(config.Library) == 0 {
+	if !hasPage && len(visible) == len(items) && len(viewLibs) == 0 {
 		return nil
 	}
-	combined := make([]json.RawMessage, 0, len(config.Library)+len(visible))
-	for _, lib := range config.Library {
+	combined := make([]json.RawMessage, 0, len(viewLibs)+len(visible))
+	for _, lib := range viewLibs {
 		encoded, err := buildVirtualCollectionFolderJSON(collectionFolderTemplate, lib, serverID)
 		if err != nil {
 			return err
@@ -440,9 +461,117 @@ func formatVirtualLatestSectionName(lib Library, lang string) string {
 	return "最新" + name
 }
 
+func buildVirtualHomeSection(lib Library, latestTemplate json.RawMessage, serverID, lang string, allowParentless bool) (json.RawMessage, bool, error) {
+	id := HashNameToID(lib.Name)
+	var parentItem map[string]interface{}
+	if lib.showInViews() {
+		if serverID != "" {
+			var err error
+			parentItem, err = buildVirtualCollectionFolder(collectionFolderTemplate, lib, serverID)
+			if err != nil {
+				return nil, false, err
+			}
+		} else if !allowParentless {
+			return nil, false, nil
+		}
+	}
+	var vSec map[string]interface{}
+	if len(latestTemplate) > 0 && json.Unmarshal(latestTemplate, &vSec) == nil && vSec != nil {
+	} else {
+		vSec = map[string]interface{}{
+			"Monitor":               []string{"markplayed", "videoplayback"},
+			"ItemTypes":             []string{},
+			"ExcludedFolders":       []string{},
+			"CardSizeOffset":        0,
+			"IncludeNextUpInResume": true,
+		}
+	}
+	for _, staleKey := range []string{
+		"CollectionType", "CustomName", "Subtitle", "ViewType", "ImageType",
+		"DisplayMode", "ScrollDirection", "ParentItem", "ParentId",
+		"RefreshInterval", "SortBy", "SortOrder", "TextInfo", "PremiumFeature", "PremiumMessage",
+	} {
+		delete(vSec, staleKey)
+	}
+	queryObj := map[string]interface{}{
+		"StudioIds":       []string{},
+		"TagIds":          []string{},
+		"GenreIds":        []string{},
+		"CollectionTypes": []string{},
+	}
+	if lib.Source.Type != sourceDailyPicks {
+		queryObj["IsPlayed"] = false
+	}
+
+	title := formatVirtualLatestSectionName(lib, lang)
+	vSec["CardSizeOffset"] = 0
+	if hs := lib.HomeSection; hs != nil {
+		if hs.Title != "" {
+			title = hs.Title
+		}
+		if hs.Subtitle != "" {
+			vSec["Subtitle"] = hs.Subtitle
+		}
+		if hs.ViewType != "" {
+			vSec["ViewType"] = hs.ViewType
+		}
+		if hs.ImageType != "" {
+			vSec["ImageType"] = hs.ImageType
+		}
+		if hs.CardSizeOffset != nil {
+			vSec["CardSizeOffset"] = *hs.CardSizeOffset
+		}
+		if hs.ScrollDirection != "" {
+			vSec["ScrollDirection"] = hs.ScrollDirection
+		}
+		if hs.RefreshIntervalMs != nil {
+			vSec["RefreshInterval"] = *hs.RefreshIntervalMs
+		}
+		if hs.SortBy != "" {
+			vSec["SortBy"] = hs.SortBy
+		}
+		if hs.SortOrder != "" {
+			vSec["SortOrder"] = hs.SortOrder
+		}
+		if hs.IsPlayed != nil {
+			queryObj["IsPlayed"] = *hs.IsPlayed
+		}
+	}
+	vSec["Name"] = title
+	vSec["Id"] = "latestmedia_" + id
+	vSec["SectionType"] = "latestmedia"
+	if parentItem != nil {
+		vSec["ParentItem"] = parentItem
+		vSec["ParentId"] = id
+	}
+	vSec["Query"] = queryObj
+	setVirtualCollectionType(vSec, lib.CollectionType)
+	encoded, err := json.Marshal(vSec)
+	if err != nil {
+		return nil, false, err
+	}
+	return encoded, true, nil
+}
+
+func queryValuesFold(query url.Values, key string) []string {
+	var out []string
+	for name, values := range query {
+		if strings.EqualFold(name, key) {
+			out = append(out, values...)
+		}
+	}
+	return out
+}
+
 func hookHomeSections(resp *http.Response) error {
-	if resp.StatusCode != http.StatusOK || len(config.Library) == 0 && len(config.Hide) == 0 {
+	if resp.StatusCode != http.StatusOK || !hasHomeSectionLibraries() && len(config.Hide) == 0 {
 		return nil
+	}
+	// Never inject synthetic sections into Emby 4.10's Home Screen editor (isEditMode=true / 1).
+	if rawEdit := strings.TrimSpace(queryValue(resp.Request.URL.Query(), "isEditMode")); rawEdit != "" {
+		if editMode, err := strconv.ParseBool(rawEdit); err == nil && editMode {
+			return nil
+		}
 	}
 	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	switch encoding {
@@ -478,16 +607,18 @@ func hookHomeSections(resp *http.Response) error {
 	metas := make([]sectionMeta, len(sections))
 	var serverID string
 	var latestTemplate json.RawMessage
-	hasLatestSection := false
+	firstLatestIdx := -1
+	lastLatestIdx := -1
 	for i, rawSec := range sections {
 		if json.Unmarshal(rawSec, &metas[i]) != nil {
 			return nil
 		}
 		if strings.EqualFold(metas[i].SectionType, "latestmedia") {
-			if !hasLatestSection {
-				hasLatestSection = true
+			if firstLatestIdx < 0 {
+				firstLatestIdx = i
 				latestTemplate = rawSec
 			}
+			lastLatestIdx = i
 		}
 		if serverID == "" {
 			if metas[i].ParentItem.ServerID != "" {
@@ -497,63 +628,61 @@ func hookHomeSections(resp *http.Response) error {
 			}
 		}
 	}
-	// Honor users who disabled Latest Media rows in Emby Home Screen settings.
-	if !hasLatestSection {
+	hasLatestSection := firstLatestIdx >= 0
+
+	displayModes := queryValuesFold(resp.Request.URL.Query(), "displayMode")
+	var topLibs, beforeLatestLibs, afterLatestLibs, bottomLibs []Library
+	for _, lib := range config.Library {
+		if !lib.showInHomeSections() || !lib.matchesDisplayMode(displayModes) {
+			continue
+		}
+		switch lib.homeSectionPosition() {
+		case homePosTop:
+			topLibs = append(topLibs, lib)
+		case homePosAfterLatest:
+			afterLatestLibs = append(afterLatestLibs, lib)
+		case homePosBottom:
+			bottomLibs = append(bottomLibs, lib)
+		default:
+			beforeLatestLibs = append(beforeLatestLibs, lib)
+		}
+	}
+	if !hasLatestSection && len(topLibs) == 0 && len(bottomLibs) == 0 {
 		return nil
 	}
-	canInject := len(config.Library) > 0 && serverID != ""
+
 	hideAll := slices.Contains(config.Hide, "all")
 	lang := requestLanguage(resp.Request)
-
 	result := make([]json.RawMessage, 0, len(sections)+len(config.Library))
-	insertedVirtual := false
+	insertedAny := false
 	hiddenAny := false
+
+	appendVirtual := func(libs []Library, allowParentless bool) error {
+		for _, lib := range libs {
+			encoded, ok, err := buildVirtualHomeSection(lib, latestTemplate, serverID, lang, allowParentless)
+			if err != nil {
+				return err
+			}
+			if ok {
+				result = append(result, encoded)
+				insertedAny = true
+			}
+		}
+		return nil
+	}
+
+	if err := appendVirtual(topLibs, !hasLatestSection); err != nil {
+		return err
+	}
 	for i, rawSec := range sections {
 		meta := metas[i]
 		if !strings.EqualFold(meta.SectionType, "latestmedia") {
 			result = append(result, rawSec)
 			continue
 		}
-		if canInject && !insertedVirtual {
-			insertedVirtual = true
-			for _, lib := range config.Library {
-				id := HashNameToID(lib.Name)
-				parentItem, err := buildVirtualCollectionFolder(collectionFolderTemplate, lib, serverID)
-				if err != nil {
-					return err
-				}
-				var vSec map[string]interface{}
-				if err := json.Unmarshal(latestTemplate, &vSec); err != nil || vSec == nil {
-					vSec = map[string]interface{}{
-						"Monitor":               []string{"markplayed", "videoplayback"},
-						"ItemTypes":             []string{},
-						"ExcludedFolders":       []string{},
-						"CardSizeOffset":        0,
-						"IncludeNextUpInResume": true,
-					}
-				}
-				queryObj := map[string]interface{}{
-					"StudioIds":       []string{},
-					"TagIds":          []string{},
-					"GenreIds":        []string{},
-					"CollectionTypes": []string{},
-				}
-				if lib.Source.Type != sourceDailyPicks {
-					queryObj["IsPlayed"] = false
-				}
-				delete(vSec, "CollectionType")
-				vSec["Name"] = formatVirtualLatestSectionName(lib, lang)
-				vSec["Id"] = "latestmedia_" + id
-				vSec["SectionType"] = "latestmedia"
-				vSec["ParentItem"] = parentItem
-				vSec["ParentId"] = id
-				vSec["Query"] = queryObj
-				setVirtualCollectionType(vSec, lib.CollectionType)
-				encoded, err := json.Marshal(vSec)
-				if err != nil {
-					return err
-				}
-				result = append(result, encoded)
+		if i == firstLatestIdx {
+			if err := appendVirtual(beforeLatestLibs, false); err != nil {
+				return err
 			}
 		}
 		collectionType := meta.CollectionType
@@ -565,8 +694,16 @@ func hookHomeSections(resp *http.Response) error {
 		} else {
 			hiddenAny = true
 		}
+		if i == lastLatestIdx {
+			if err := appendVirtual(afterLatestLibs, false); err != nil {
+				return err
+			}
+		}
 	}
-	if !insertedVirtual && !hiddenAny {
+	if err := appendVirtual(bottomLibs, !hasLatestSection); err != nil {
+		return err
+	}
+	if !insertedAny && !hiddenAny {
 		return nil
 	}
 

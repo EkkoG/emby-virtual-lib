@@ -69,6 +69,18 @@ library:
   - `source.type` 和 `source.id`：必填，填入 Emby 中现有的库或合集 ID。`library` 递归查询原生库。`collection_members` 只读取原生合集的直接成员。
   - `source.filter`：仅 `library` 可以设置。填写筛选的 `type` 和单个 Emby `id`。类型包括 `tag`、`genre`、`studio` 和 `person`。
   - `image`：自定义封面路径，可省略。
+  - `home_section`：（可选，主要面向 Emby 4.10+ 首页分区）自定义首页分区样式与位置：
+    - `enabled`：是否显示在 4.10 首页推荐分区中，默认 `true`；设为 `false` 表示仅出现在「我的媒体」。
+    - `in_views`：是否出现在「我的媒体」瓷砖中，默认 `true`；设为 `false` 表示仅作为 4.10 首页专题行展示（不占用媒体库位置、不生成封面，且在 Emby 4.8/4.9 的 `/Views` 中也会隐藏，因此仅建议在 Emby 4.10+ 上使用）。
+    - `title` / `subtitle`：自定义首页分区标题与标题下方的副标题。
+    - `view_type`：展示形态，支持 `cards`（默认卡片）、`spotlight`（焦点大图轮播）、`buttons`（按钮）、`list`（列表）。配合 `position: top` 使用 `spotlight` 可渲染为首页顶部大图轮播横幅。
+    - `position`：在首页中的位置，支持 `top`（顶部第 1 位）、`before_latest`（默认，原生最新行之前）、`after_latest`（原生最新行之后）、`bottom`（最底部）。
+    - `image_type`：卡片图片样式，支持 `Primary`（竖版海报）或 `Thumb`（横版缩略图）。
+    - `card_size_offset`：卡片大小微调，范围 `-2` 到 `2`。
+    - `scroll_direction`：滚动方向，支持 `Horizontal` 或 `Vertical`。
+    - `display_modes`：限制生效的客户端类型，可组合 `mobile`、`desktop`、`tv`；留空表示全端生效。
+    - `refresh_interval_ms`：客户端自动刷新间隔（毫秒，最小 `10000`）。
+    - `sort_by` / `sort_order` / `is_played`：首页分区默认排序与已播过滤（例如 `sort_by: Random` 可配合 Emby 4.10 `RandomSeed` 实现翻页稳定、刷新换一批的随机推荐）。
 
 电视剧入口默认显示整部剧，使用原条目 ID 打开季和分集。虚拟列表及「最新添加」始终展开条目。原生 Emby 入口继续支持合集分组。客户端在虚拟库中选择与配置冲突的同类筛选时会收到 HTTP 400。Emby 在限定合集范围后用 `Ids` 查成员可能返回空，单条详情仍使用原条目 ID。
 
@@ -164,8 +176,8 @@ server {
     listen 80;
     server_name your.domain.com;
 
-        # 只将 /emby/Users/<id>/Views、/Items、/Items/Latest 等需要 hook 的 API 反代到 emby-virtual-lib
-        location ~ /Users/[^/]+/(Views|Items|Items/Latest) {
+        # 只将 /emby/Users/<id>/Views、/HomeSections、/Sections/.../Items、/Items、/Items/Latest 等需要 hook 的 API 反代到 emby-virtual-lib
+        location ~* /Users/[^/]+/(Views|HomeSections|Sections/[^/]+/Items|Items|Items/Latest) {
                 proxy_pass http://emby_virtual_lib;
                 proxy_redirect          off;
                 proxy_buffering         off;

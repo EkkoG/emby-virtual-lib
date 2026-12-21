@@ -81,7 +81,7 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 				if _, ok := libraryMap[m[1]]; ok {
 					*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
 				}
-			} else if hookSectionViewsRe.MatchString(req.URL.Path) && (len(config.Library) > 0 || len(config.Hide) > 0) {
+			} else if hookSectionViewsRe.MatchString(req.URL.Path) && (hasViewLibraries() || len(config.Hide) > 0) {
 				q := req.URL.Query()
 				page := sectionViewsPage{}
 				stripped := false

@@ -1103,3 +1103,372 @@ func TestEmby410HomeSectionsAndSectionItems(t *testing.T) {
 		t.Fatalf("non-virtual 500 must pass through, got %d", recErr.Code)
 	}
 }
+
+func TestEmby410EnhancedHomeSections(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+	intPtr := func(n int) *int { return &n }
+
+	// 1. Validation & normalization tests
+	valid := Library{
+		Name:           "Spotlight",
+		CollectionType: collectionMixed,
+		Source:         LibrarySource{Type: sourceDailyPicks, ID: "today001"},
+		HomeSection: &HomeSectionConfig{
+			Title:             " 今日焦点 ",
+			Subtitle:          " 每日个性化精选 ",
+			ViewType:          "Spotlight",
+			Position:          "TOP",
+			ImageType:         "thumb",
+			CardSizeOffset:    intPtr(1),
+			ScrollDirection:   "horizontal",
+			DisplayModes:      []string{"TV", "Desktop"},
+			RefreshIntervalMs: intPtr(60000),
+			SortBy:            "Random",
+			SortOrder:         "ascending",
+		},
+	}
+	if err := valid.validate(); err != nil {
+		t.Fatalf("expected valid home_section, got %v", err)
+	}
+	if valid.HomeSection.ViewType != "spotlight" || valid.HomeSection.Position != "top" ||
+		valid.HomeSection.ImageType != "Thumb" || valid.HomeSection.ScrollDirection != "Horizontal" ||
+		valid.HomeSection.SortOrder != "Ascending" || valid.HomeSection.DisplayModes[0] != "tv" {
+		t.Fatalf("expected normalized home_section fields, got %+v", valid.HomeSection)
+	}
+
+	invalidCases := []struct {
+		name string
+		hs   HomeSectionConfig
+	}{
+		{"hidden everywhere", HomeSectionConfig{Enabled: boolPtr(false), InViews: boolPtr(false)}},
+		{"bad view_type", HomeSectionConfig{ViewType: "carousel"}},
+		{"bad position", HomeSectionConfig{Position: "middle"}},
+		{"bad image_type", HomeSectionConfig{ImageType: "Banner"}},
+		{"offset too large", HomeSectionConfig{CardSizeOffset: intPtr(3)}},
+		{"offset too small", HomeSectionConfig{CardSizeOffset: intPtr(-3)}},
+		{"bad scroll", HomeSectionConfig{ScrollDirection: "Diagonal"}},
+		{"bad display_mode", HomeSectionConfig{DisplayModes: []string{"fridge"}}},
+		{"refresh too fast", HomeSectionConfig{RefreshIntervalMs: intPtr(500)}},
+		{"bad sort_order", HomeSectionConfig{SortOrder: "Sideways"}},
+	}
+	for _, tc := range invalidCases {
+		bad := Library{
+			Name:           tc.name,
+			CollectionType: collectionMixed,
+			Source:         LibrarySource{Type: sourceLibrary, ID: "1"},
+			HomeSection:    &tc.hs,
+		}
+		if err := bad.validate(); err == nil {
+			t.Fatalf("expected validation error for %s", tc.name)
+		}
+	}
+
+	// 2. End-to-end 4.10 enhanced HomeSections + decoupled views + RandomSeed + isEditMode
+	dailyPicksCacheMu.Lock()
+	dailyPicksCache = map[string]dailyPicksCacheEntry{}
+	dailyPicksCacheMu.Unlock()
+
+	spotlightLib := Library{
+		Name:           "为你推荐",
+		CollectionType: collectionMixed,
+		Source:         LibrarySource{Type: sourceDailyPicks, ID: "today001"},
+		HomeSection: &HomeSectionConfig{
+			Title:             "为你推荐",
+			Subtitle:          "根据你的观影口味每日精选",
+			ViewType:          "spotlight",
+			Position:          "top",
+			RefreshIntervalMs: intPtr(1800000),
+		},
+	}
+	homeOnlyRandom := Library{
+		Name:           "随便看看",
+		CollectionType: collectionMovies,
+		Source:         LibrarySource{Type: sourceLibrary, ID: "4"},
+		HomeSection: &HomeSectionConfig{
+			InViews:         boolPtr(false),
+			Title:           "手气不错",
+			Subtitle:        "刷新首页换一批",
+			ImageType:       "Thumb",
+			CardSizeOffset:  intPtr(1),
+			ScrollDirection: "Horizontal",
+			Position:        "bottom",
+			SortBy:          "Random",
+			IsPlayed:        boolPtr(false),
+		},
+	}
+	tvOnlyAfter := Library{
+		Name:           "电视精选",
+		CollectionType: collectionTVShows,
+		Source:         LibrarySource{Type: sourceLibrary, ID: "1241"},
+		HomeSection: &HomeSectionConfig{
+			InViews:      boolPtr(false),
+			Position:     "after_latest",
+			DisplayModes: []string{"tv"},
+		},
+	}
+	viewsOnly := Library{
+		Name:           "仅媒体库",
+		CollectionType: collectionMovies,
+		Source:         LibrarySource{Type: sourceLibrary, ID: "4"},
+		HomeSection: &HomeSectionConfig{
+			Enabled: boolPtr(false),
+		},
+	}
+	testLibraries(t, spotlightLib, homeOnlyRandom, tvOnlyAfter, viewsOnly)
+	config.EmbyApiKey = "test-api-key"
+
+	spotlightID := HashNameToID(spotlightLib.Name)
+	randomID := HashNameToID(homeOnlyRandom.Name)
+	tvID := HashNameToID(tvOnlyAfter.Name)
+	viewsOnlyID := HashNameToID(viewsOnly.Name)
+
+	// Verify generateCovers skips in_views=false libraries
+	var generated []string
+	generateCovers(config.Library, func(lib *Library) error {
+		generated = append(generated, lib.Name)
+		return nil
+	})
+	if len(generated) != 2 {
+		t.Fatalf("expected generateCovers to run only for 2 in_views libraries, got %v", generated)
+	}
+
+	var gotRandomSortBy, gotRandomSeed, gotRandomSortOrder string
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/emby/Users/userA/HomeSections":
+			io.WriteString(w, `[
+				{"Name":"我的媒体","Id":"smalllibrarytiles","SectionType":"userviews"},
+				{"Name":"继续观看","Id":"resume","SectionType":"resume"},
+				{"Name":"最新国产剧","Id":"latestmedia_1241","SectionType":"latestmedia","CollectionType":"tvshows","ParentId":"1241","ParentItem":{"Id":"1241","Name":"国产剧","ServerId":"srv410","Type":"CollectionFolder","CollectionType":"tvshows"}}
+			]`)
+		case r.URL.Path == "/emby/Users/userA/Sections/smalllibrarytiles/Items":
+			io.WriteString(w, `{"Items":[{"Id":"1241","Name":"国产剧","Type":"CollectionFolder","CollectionType":"tvshows","ServerId":"srv410"}],"TotalRecordCount":1}`)
+		case r.URL.Path == "/emby/Users/userA/Sections/latestmedia_"+randomID+"/Items":
+			w.WriteHeader(http.StatusInternalServerError)
+		case r.URL.Path == "/emby/Users/userA/Items" && q.Get("ParentId") == "4":
+			gotRandomSortBy = q.Get("SortBy")
+			gotRandomSeed = q.Get("RandomSeed")
+			gotRandomSortOrder = q.Get("SortOrder")
+			io.WriteString(w, `{"Items":[{"Id":"77","Name":"Random Movie"}],"TotalRecordCount":1}`)
+		default:
+			io.WriteString(w, `{"Items":[],"TotalRecordCount":0}`)
+		}
+	})
+
+	// 2a. smalllibrarytiles contains ONLY in_views=true libs (为你推荐 + 仅媒体库 + 国产剧), NOT home-only libs
+	recViews := httptest.NewRecorder()
+	proxy.ServeHTTP(recViews, httptest.NewRequest("GET", "/emby/Users/userA/Sections/smalllibrarytiles/Items?Limit=12", nil))
+	var viewsResp struct {
+		Items            []struct{ Id, Name string }
+		TotalRecordCount int
+	}
+	if err := json.Unmarshal(recViews.Body.Bytes(), &viewsResp); err != nil {
+		t.Fatal(err)
+	}
+	if viewsResp.TotalRecordCount != 3 || len(viewsResp.Items) != 3 ||
+		viewsResp.Items[0].Id != spotlightID || viewsResp.Items[1].Id != viewsOnlyID || viewsResp.Items[2].Id != "1241" {
+		t.Fatalf("unexpected views items (home-only libs must be excluded): %+v", viewsResp)
+	}
+
+	// 2b. HomeSections on mobile,desktop: spotlight at index 0, tv-only excluded, views-only excluded, random at bottom without ParentItem
+	recDesktop := httptest.NewRecorder()
+	proxy.ServeHTTP(recDesktop, httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?displayMode=mobile,desktop", nil))
+	var hsDesktop []struct {
+		Id              string
+		Name            string
+		Subtitle        string
+		ViewType        string
+		ImageType       string
+		CardSizeOffset  int
+		ScrollDirection string
+		RefreshInterval int
+		ParentId        string
+		ParentItem      map[string]interface{}
+	}
+	if err := json.Unmarshal(recDesktop.Body.Bytes(), &hsDesktop); err != nil {
+		t.Fatal(err)
+	}
+	// Expected order: [spotlight, smalllibrarytiles, resume, latestmedia_1241, random(bottom)]
+	if len(hsDesktop) != 5 {
+		t.Fatalf("expected 5 desktop sections, got %d: %s", len(hsDesktop), recDesktop.Body.String())
+	}
+	if hsDesktop[0].Id != "latestmedia_"+spotlightID || hsDesktop[0].ViewType != "spotlight" ||
+		hsDesktop[0].Subtitle != "根据你的观影口味每日精选" || hsDesktop[0].RefreshInterval != 1800000 {
+		t.Fatalf("unexpected top spotlight section: %+v", hsDesktop[0])
+	}
+	last := hsDesktop[4]
+	if last.Id != "latestmedia_"+randomID || last.Name != "手气不错" || last.Subtitle != "刷新首页换一批" ||
+		last.ImageType != "Thumb" || last.CardSizeOffset != 1 || last.ScrollDirection != "Horizontal" ||
+		last.ParentId != "" || last.ParentItem != nil {
+		t.Fatalf("unexpected home-only bottom section: %+v", last)
+	}
+
+	// 2c. HomeSections on tv: includes tv-only section right after latestmedia_1241
+	recTV := httptest.NewRecorder()
+	proxy.ServeHTTP(recTV, httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?displayMode=tv", nil))
+	var hsTV []struct{ Id string }
+	if err := json.Unmarshal(recTV.Body.Bytes(), &hsTV); err != nil {
+		t.Fatal(err)
+	}
+	if len(hsTV) != 6 || hsTV[4].Id != "latestmedia_"+tvID || hsTV[5].Id != "latestmedia_"+randomID {
+		t.Fatalf("expected tv-only section after_latest on displayMode=tv, got %+v", hsTV)
+	}
+
+	// 2d. isEditMode=true / True / 1 all pass through untouched (3 original sections only)
+	for _, rawEdit := range []string{"true", "True", "1"} {
+		recEdit := httptest.NewRecorder()
+		proxy.ServeHTTP(recEdit, httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?displayMode=mobile,desktop&isEditMode="+rawEdit, nil))
+		var hsEdit []struct{ Id string }
+		if err := json.Unmarshal(recEdit.Body.Bytes(), &hsEdit); err != nil {
+			t.Fatal(err)
+		}
+		if len(hsEdit) != 3 {
+			t.Fatalf("isEditMode=%s must pass through untouched, got %d: %s", rawEdit, len(hsEdit), recEdit.Body.String())
+		}
+	}
+
+	// 2e. RandomSeed + home_section.sort_by=Random forwarded cleanly without SortOrder=Descending,
+	// and explicit client SortBy overrides home_section.sort_by.
+	recRand := httptest.NewRecorder()
+	proxy.ServeHTTP(recRand, httptest.NewRequest("GET", "/emby/Users/userA/Sections/latestmedia_"+randomID+"/Items?Limit=12&RandomSeed=424242", nil))
+	if recRand.Code != 200 || gotRandomSortBy != "Random" || gotRandomSeed != "424242" || gotRandomSortOrder != "" {
+		t.Fatalf("random section query mismatch: code=%d sortBy=%q seed=%q sortOrder=%q", recRand.Code, gotRandomSortBy, gotRandomSeed, gotRandomSortOrder)
+	}
+	recClientSort := httptest.NewRecorder()
+	proxy.ServeHTTP(recClientSort, httptest.NewRequest("GET", "/emby/Users/userA/Sections/latestmedia_"+randomID+"/Items?Limit=12&SortBy=DateCreated", nil))
+	if recClientSort.Code != 200 || gotRandomSortBy != "DateCreated" {
+		t.Fatalf("client SortBy must override home_section.sort_by, got code=%d sortBy=%q", recClientSort.Code, gotRandomSortBy)
+	}
+
+	// 2f. When hasLatestSection==false (user disabled native Latest Media), top (even in_views=true) & bottom still inject gracefully
+	proxyNoLatest := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `[{"Name":"我的媒体","Id":"smalllibrarytiles","SectionType":"userviews"},{"Name":"继续观看","Id":"resume","SectionType":"resume"}]`)
+	})
+	recNoLat := httptest.NewRecorder()
+	proxyNoLatest.ServeHTTP(recNoLat, httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?displayMode=mobile,desktop", nil))
+	var hsNoLat []struct {
+		Id         string
+		ViewType   string
+		ParentItem map[string]interface{}
+	}
+	if err := json.Unmarshal(recNoLat.Body.Bytes(), &hsNoLat); err != nil {
+		t.Fatal(err)
+	}
+	if len(hsNoLat) != 4 || hsNoLat[0].Id != "latestmedia_"+spotlightID || hsNoLat[0].ViewType != "spotlight" ||
+		hsNoLat[0].ParentItem != nil || hsNoLat[3].Id != "latestmedia_"+randomID {
+		t.Fatalf("expected top & bottom sections even when hasLatestSection==false, got %+v", hsNoLat)
+	}
+
+	// 2g. daily_picks with home_section.sort_by=Random delegates shuffling/pagination to Emby (does not reorder back)
+	t.Run("daily_picks with sort_by Random", func(t *testing.T) {
+		dailyPicksCacheMu.Lock()
+		dailyPicksCache = map[string]dailyPicksCacheEntry{}
+		dailyPicksCacheMu.Unlock()
+
+		randDaily := Library{
+			Name:           "随机推荐",
+			CollectionType: collectionMixed,
+			Source:         LibrarySource{Type: sourceDailyPicks, ID: "today001"},
+			HomeSection:    &HomeSectionConfig{SortBy: "Random"},
+		}
+		testLibraries(t, randDaily)
+		config.EmbyApiKey = "test-api-key"
+		rid := HashNameToID(randDaily.Name)
+
+		var seenSort, seenSeed, seenLimit string
+		p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/emby/Users/userA/Sections/latestmedia_"+rid+"/Items":
+				w.WriteHeader(http.StatusInternalServerError)
+			case r.URL.Path == "/emby/DailyPicks/UserPicks":
+				io.WriteString(w, `{"RuleId":"today001","ItemIds":["50","40","30"]}`)
+			case r.URL.Path == "/emby/Users/userA/Items":
+				seenSort = q.Get("SortBy")
+				seenSeed = q.Get("RandomSeed")
+				seenLimit = q.Get("Limit")
+				// Emby returns randomly ordered [30, 50]; proxy must keep [30, 50] instead of reordering to [50, 30]
+				io.WriteString(w, `{"Items":[{"Id":"30","Name":"M30"},{"Id":"50","Name":"M50"}],"TotalRecordCount":3}`)
+			}
+		})
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest("GET", "/emby/Users/userA/Sections/latestmedia_"+rid+"/Items?StartIndex=0&Limit=2&RandomSeed=777", nil))
+		var out struct {
+			Items []struct{ Id string }
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if seenSort != "Random" || seenSeed != "777" || seenLimit != "2" || len(out.Items) != 2 || out.Items[0].Id != "30" {
+			t.Fatalf("unexpected daily_picks random behavior: sort=%q seed=%q limit=%q items=%+v", seenSort, seenSeed, seenLimit, out.Items)
+		}
+	})
+
+	// 2h. All in_views=false with empty Hide does not strip StartIndex/Limit on smalllibrarytiles
+	t.Run("all in_views false passes smalllibrarytiles through untouched", func(t *testing.T) {
+		testLibraries(t, homeOnlyRandom)
+		config.Hide = nil
+		var upstreamQuery string
+		p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+			upstreamQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"Items":[{"Id":"1241","Name":"国产剧","Type":"CollectionFolder","CollectionType":"tvshows","ServerId":"srv410"}],"TotalRecordCount":1}`)
+		})
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest("GET", "/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=0&Limit=12", nil))
+		if rec.Code != 200 || !strings.Contains(upstreamQuery, "StartIndex=0") || !strings.Contains(upstreamQuery, "Limit=12") {
+			t.Fatalf("expected StartIndex/Limit preserved upstream, got code=%d query=%q", rec.Code, upstreamQuery)
+		}
+	})
+
+	// 2i. LoadConfig YAML round-trip normalization & unknown field rejection inside home_section
+	t.Run("LoadConfig home_section YAML validation", func(t *testing.T) {
+		goodPath := filepath.Join(t.TempDir(), "good.yaml")
+		goodYAML := `
+emby_server: http://127.0.0.1:8096
+library:
+  - name: 焦点推荐
+    collection_type: mixed
+    source: {type: daily_picks, id: "today001"}
+    home_section:
+      view_type: Spotlight
+      position: TOP
+      image_type: thumb
+      scroll_direction: vertical
+      display_modes: [TV, Desktop]
+      sort_order: ascending
+`
+		if err := os.WriteFile(goodPath, []byte(goodYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(goodPath)
+		if err != nil {
+			t.Fatalf("LoadConfig good YAML failed: %v", err)
+		}
+		hs := cfg.Library[0].HomeSection
+		if hs == nil || hs.ViewType != "spotlight" || hs.Position != "top" || hs.ImageType != "Thumb" || hs.ScrollDirection != "Vertical" || hs.SortOrder != "Ascending" {
+			t.Fatalf("LoadConfig did not persist normalized home_section: %+v", hs)
+		}
+
+		badPath := filepath.Join(t.TempDir(), "bad.yaml")
+		badYAML := `
+emby_server: http://127.0.0.1:8096
+library:
+  - name: 坏配置
+    collection_type: mixed
+    source: {type: daily_picks, id: "today001"}
+    home_section:
+      unknown_option: true
+`
+		if err := os.WriteFile(badPath, []byte(badYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(badPath); err == nil {
+			t.Fatal("expected LoadConfig to reject unknown field inside home_section")
+		}
+	})
+}

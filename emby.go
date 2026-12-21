@@ -292,7 +292,7 @@ func getCoverItems(ctx context.Context, lib Library, apiKey string) ([]map[strin
 
 // The virtual collection supplies the scope. The client still controls the list query.
 var virtualItemQueryParams = []string{
-	"StartIndex", "Limit", "Fields", "Filters", "SearchTerm", "SortBy", "SortOrder",
+	"StartIndex", "Limit", "Fields", "Filters", "SearchTerm", "SortBy", "SortOrder", "RandomSeed",
 	"IncludeItemTypes", "ExcludeItemTypes", "MediaTypes", "Ids", "ExcludeItemIds", "AnyProviderIdEquals",
 	"TagIds", "GenreIds", "StudioIds", "PersonIds", "Years", "IsFolder", "IsPlayed", "IsFavorite",
 	"EnableImages", "ImageTypeLimit", "EnableImageTypes", "EnableUserData", "EnableTotalRecordCount",
@@ -380,7 +380,7 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 			query.Set("Ids", strings.Join(ids, ","))
 			query.Set("Recursive", "true")
 			query.Set("GroupItemsIntoCollections", "false")
-			if queryValue(originalQuery, "SortBy") == "" {
+			if query.Get("SortBy") == "" {
 				// Fetch the full bounded candidate set so pagination preserves DailyPicks ranking.
 				if rawStart := query.Get("StartIndex"); rawStart != "" {
 					if n, err := strconv.Atoi(rawStart); err == nil && n > 0 {
@@ -438,7 +438,7 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 			return nil, errors.New("invalid item in virtual library list")
 		}
 	}
-	if len(dailyOrderIDs) > 0 && queryValue(originalQuery, "SortBy") == "" {
+	if len(dailyOrderIDs) > 0 && query.Get("SortBy") == "" {
 		ordered := reorderItemsByIDs(items, dailyOrderIDs)
 		total := len(ordered)
 		if dailyManualPage {

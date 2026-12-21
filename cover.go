@@ -28,11 +28,17 @@ const (
 var coverImageClient = &http.Client{Timeout: coverRequestTimeout}
 
 func generateCovers(libraries []Library, generate func(*Library) error) {
-	if len(libraries) == 0 {
+	targets := make([]Library, 0, len(libraries))
+	for _, lib := range libraries {
+		if lib.showInViews() {
+			targets = append(targets, lib)
+		}
+	}
+	if len(targets) == 0 {
 		return
 	}
 	start := time.Now()
-	workers := min(coverWorkers, len(libraries))
+	workers := min(coverWorkers, len(targets))
 	jobs := make(chan Library)
 	var wg sync.WaitGroup
 	for range workers {
@@ -46,13 +52,13 @@ func generateCovers(libraries []Library, generate func(*Library) error) {
 			}
 		}()
 	}
-	for _, lib := range libraries {
+	for _, lib := range targets {
 		jobs <- lib
 	}
 	close(jobs)
 	wg.Wait()
 	log.WithFields(log.Fields{
-		"libraries": len(libraries), "workers": workers, "duration_ms": time.Since(start).Milliseconds(),
+		"libraries": len(targets), "workers": workers, "duration_ms": time.Since(start).Milliseconds(),
 	}).Info("cover startup tasks finished")
 }
 
