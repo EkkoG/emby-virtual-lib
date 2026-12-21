@@ -109,7 +109,7 @@ func hookDetails(resp *http.Response) error {
 		}
 		return nil
 	}
-	return respondVirtualItems(resp, lib, false)
+	return respondVirtualItems(resp, lib, "items", false, false)
 }
 
 func isLibraryHomeQuery(query url.Values) bool {
@@ -139,12 +139,24 @@ func hookLatest(resp *http.Response) error {
 	if !ok {
 		return nil
 	}
-	return respondVirtualItems(resp, lib, true)
+	return respondVirtualItems(resp, lib, "latest", true, true)
 }
 
-func respondVirtualItems(resp *http.Response, lib Library, latest bool) error {
+func hookSectionLatest(resp *http.Response) error {
+	m := hookSectionLatestRe.FindStringSubmatch(resp.Request.URL.Path)
+	if len(m) != 2 {
+		return nil
+	}
+	lib, ok := libraryMap[m[1]]
+	if !ok {
+		return nil
+	}
+	return respondVirtualItems(resp, lib, "section_latest", true, false)
+}
+
+func respondVirtualItems(resp *http.Response, lib Library, routeLabel string, latestDefaults bool, unwrapItems bool) error {
 	start := time.Now()
-	fields := log.Fields{"route": "items", "initial_status": resp.StatusCode}
+	fields := log.Fields{"route": routeLabel, "initial_status": resp.StatusCode}
 	firstStart, _ := resp.Request.Context().Value(upstreamStartKey{}).(time.Time)
 	if !firstStart.IsZero() {
 		fields["initial_headers_ms"] = start.Sub(firstStart).Milliseconds()
@@ -152,8 +164,7 @@ func respondVirtualItems(resp *http.Response, lib Library, latest bool) error {
 		firstStart = start
 	}
 	var defaults url.Values
-	if latest {
-		fields["route"] = "latest"
+	if latestDefaults {
 		defaults = url.Values{}
 		if lib.Source.Type != sourceDailyPicks {
 			defaults.Set("SortBy", "DateLastContentAdded,DateCreated,SortName")
@@ -183,7 +194,7 @@ func respondVirtualItems(resp *http.Response, lib Library, latest bool) error {
 		default:
 			result = "lookup_error"
 		}
-	case latest:
+	case unwrapItems:
 		err = writeVirtualItems(resp, data["Items"])
 	default:
 		err = writeVirtualItems(resp, data)
@@ -239,41 +250,42 @@ func handleVirtualItemsError(resp *http.Response, err error) error {
 	return replaceResponse(resp, status.status, []byte(http.StatusText(status.status)), "text/plain; charset=utf-8")
 }
 
+const collectionFolderTemplate = `{
+	"BackdropImageTags": [],
+	"CanDelete": false,
+	"CanDownload": false,
+	"ChildCount": 1,
+	"DateCreated": "2025-04-19T09:07:17.0000000Z",
+	"DisplayPreferencesId": "470c3d1e3b5e4a0287ad485a5cf67207",
+	"Etag": "8281abb37d32a2b95db7e5a5df4407a4",
+	"ExternalUrls": [],
+	"ForcedSortName": "Sample Library",
+	"Guid": "470c3d1e3b5e4a0287ad485a5cf67207",
+	"Id": "1241",
+	"ImageTags": {
+		"Primary": "79219cbf328f6dfc6e2b3ad599233d34"
+	},
+	"IsFolder": true,
+	"LockData": false,
+	"LockedFields": [],
+	"Name": "Sample Library",
+	"ParentId": "1",
+	"PresentationUniqueKey": "470c3d1e3b5e4a0287ad485a5cf67207",
+	"PrimaryImageAspectRatio": 1.7777777777777777,
+	"ProviderIds": {},
+	"RemoteTrailers": [],
+	"ServerId": "",
+	"SortName": "Sample Library",
+	"Taglines": [],
+	"Type": "CollectionFolder",
+	"UserData": {
+		"IsFavorite": false,
+		"PlaybackPositionTicks": 0,
+		"Played": false
+	}
+}`
+
 func hookViews(resp *http.Response) error {
-	template := `{
-		"BackdropImageTags": [],
-		"CanDelete": false,
-		"CanDownload": false,
-		"ChildCount": 1,
-		"DateCreated": "2025-04-19T09:07:17.0000000Z",
-		"DisplayPreferencesId": "470c3d1e3b5e4a0287ad485a5cf67207",
-		"Etag": "8281abb37d32a2b95db7e5a5df4407a4",
-		"ExternalUrls": [],
-		"ForcedSortName": "Sample Library",
-		"Guid": "470c3d1e3b5e4a0287ad485a5cf67207",
-		"Id": "1241",
-		"ImageTags": {
-			"Primary": "79219cbf328f6dfc6e2b3ad599233d34"
-		},
-		"IsFolder": true,
-		"LockData": false,
-		"LockedFields": [],
-		"Name": "Sample Library",
-		"ParentId": "1",
-		"PresentationUniqueKey": "470c3d1e3b5e4a0287ad485a5cf67207",
-		"PrimaryImageAspectRatio": 1.7777777777777777,
-		"ProviderIds": {},
-		"RemoteTrailers": [],
-		"ServerId": "",
-		"SortName": "Sample Library",
-		"Taglines": [],
-		"Type": "CollectionFolder",
-		"UserData": {
-			"IsFavorite": false,
-			"PlaybackPositionTicks": 0,
-			"Played": false
-		}
-	}`
 	if resp.StatusCode != http.StatusOK || len(config.Library) == 0 && len(config.Hide) == 0 {
 		return nil
 	}
@@ -306,7 +318,8 @@ func hookViews(resp *http.Response) error {
 	var serverID string
 	visible := make([]json.RawMessage, 0, len(items))
 	hideAll := slices.Contains(config.Hide, "all")
-	directViews := hookViewsRe.MatchString(resp.Request.URL.Path)
+	directViews := hookViewsRe.MatchString(resp.Request.URL.Path) || hookSectionViewsRe.MatchString(resp.Request.URL.Path)
+	page, hasPage := resp.Request.Context().Value(sectionViewsPageKey{}).(sectionViewsPage)
 	for _, item := range items {
 		var view struct {
 			Type           string
@@ -335,38 +348,229 @@ func hookViews(resp *http.Response) error {
 	if len(config.Library) > 0 && serverID == "" {
 		return nil
 	}
-	if len(visible) == len(items) && len(config.Library) == 0 {
+	if !hasPage && len(visible) == len(items) && len(config.Library) == 0 {
 		return nil
 	}
-	result := make([]json.RawMessage, 0, len(config.Library)+len(visible))
+	combined := make([]json.RawMessage, 0, len(config.Library)+len(visible))
 	for _, lib := range config.Library {
-		var item map[string]interface{}
-		if err := json.Unmarshal([]byte(template), &item); err != nil {
-			return err
-		}
-		id := HashNameToID(lib.Name)
-		item["Name"] = lib.Name
-		item["SortName"] = lib.Name
-		item["ForcedSortName"] = lib.Name
-		item["Id"] = id
-		item["ImageTags"] = map[string]string{"Primary": id}
-		item["ServerId"] = serverID
-		setVirtualCollectionType(item, lib.CollectionType)
-		encoded, err := json.Marshal(item)
+		encoded, err := buildVirtualCollectionFolderJSON(collectionFolderTemplate, lib, serverID)
 		if err != nil {
 			return err
 		}
-		result = append(result, encoded)
+		combined = append(combined, encoded)
 	}
-	result = append(result, visible...)
+	combined = append(combined, visible...)
+	total := len(combined)
+	result := combined
+	if hasPage {
+		start := page.startIndex
+		if start > total {
+			start = total
+		}
+		end := total
+		if page.hasLimit && page.limit < end-start {
+			end = start + page.limit
+		}
+		result = combined[start:end]
+	}
 	data["Items"], err = json.Marshal(result)
 	if err != nil {
 		return err
 	}
 	if _, ok := data["TotalRecordCount"]; ok {
-		data["TotalRecordCount"] = json.RawMessage(strconv.Itoa(len(result)))
+		data["TotalRecordCount"] = json.RawMessage(strconv.Itoa(total))
 	}
 	newBody, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	return replaceResponse(resp, http.StatusOK, newBody, "application/json")
+}
+
+func buildVirtualCollectionFolder(template string, lib Library, serverID string) (map[string]interface{}, error) {
+	var item map[string]interface{}
+	if err := json.Unmarshal([]byte(template), &item); err != nil {
+		return nil, err
+	}
+	id := HashNameToID(lib.Name)
+	item["Name"] = lib.Name
+	item["SortName"] = lib.Name
+	item["ForcedSortName"] = lib.Name
+	item["Id"] = id
+	item["ImageTags"] = map[string]string{"Primary": id}
+	item["ServerId"] = serverID
+	setVirtualCollectionType(item, lib.CollectionType)
+	return item, nil
+}
+
+func buildVirtualCollectionFolderJSON(template string, lib Library, serverID string) (json.RawMessage, error) {
+	item, err := buildVirtualCollectionFolder(template, lib, serverID)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(item)
+}
+
+func requestLanguage(req *http.Request) string {
+	if lang := strings.TrimSpace(queryValue(req.URL.Query(), "X-Emby-Language")); lang != "" {
+		return lang
+	}
+	if lang := strings.TrimSpace(req.Header.Get("X-Emby-Language")); lang != "" {
+		return lang
+	}
+	if lang := strings.TrimSpace(req.Header.Get("Accept-Language")); lang != "" {
+		first, _, _ := strings.Cut(lang, ",")
+		first, _, _ = strings.Cut(first, ";")
+		return strings.TrimSpace(first)
+	}
+	return ""
+}
+
+func formatVirtualLatestSectionName(lib Library, lang string) string {
+	name := strings.TrimSpace(lib.Name)
+	if lib.Source.Type == sourceDailyPicks || strings.HasPrefix(name, "最新") || strings.HasPrefix(name, "最近") {
+		return name
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(lang)), "en") {
+		if strings.HasPrefix(strings.ToLower(name), "latest ") {
+			return name
+		}
+		return "Latest " + name
+	}
+	return "最新" + name
+}
+
+func hookHomeSections(resp *http.Response) error {
+	if resp.StatusCode != http.StatusOK || len(config.Library) == 0 && len(config.Hide) == 0 {
+		return nil
+	}
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity", "br", "deflate", "gzip":
+	default:
+		return nil
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	body, err := decodeBodyByContentEncoding(raw, encoding)
+	if err != nil {
+		return nil
+	}
+	var sections []json.RawMessage
+	if json.Unmarshal(body, &sections) != nil || len(sections) == 0 {
+		return nil
+	}
+
+	type sectionMeta struct {
+		SectionType    string
+		CollectionType string
+		ServerID       string `json:"ServerId"`
+		ParentItem     struct {
+			ServerID       string `json:"ServerId"`
+			CollectionType string
+		}
+	}
+
+	metas := make([]sectionMeta, len(sections))
+	var serverID string
+	var latestTemplate json.RawMessage
+	hasLatestSection := false
+	for i, rawSec := range sections {
+		if json.Unmarshal(rawSec, &metas[i]) != nil {
+			return nil
+		}
+		if strings.EqualFold(metas[i].SectionType, "latestmedia") {
+			if !hasLatestSection {
+				hasLatestSection = true
+				latestTemplate = rawSec
+			}
+		}
+		if serverID == "" {
+			if metas[i].ParentItem.ServerID != "" {
+				serverID = metas[i].ParentItem.ServerID
+			} else if metas[i].ServerID != "" {
+				serverID = metas[i].ServerID
+			}
+		}
+	}
+	// Honor users who disabled Latest Media rows in Emby Home Screen settings.
+	if !hasLatestSection {
+		return nil
+	}
+	canInject := len(config.Library) > 0 && serverID != ""
+	hideAll := slices.Contains(config.Hide, "all")
+	lang := requestLanguage(resp.Request)
+
+	result := make([]json.RawMessage, 0, len(sections)+len(config.Library))
+	insertedVirtual := false
+	hiddenAny := false
+	for i, rawSec := range sections {
+		meta := metas[i]
+		if !strings.EqualFold(meta.SectionType, "latestmedia") {
+			result = append(result, rawSec)
+			continue
+		}
+		if canInject && !insertedVirtual {
+			insertedVirtual = true
+			for _, lib := range config.Library {
+				id := HashNameToID(lib.Name)
+				parentItem, err := buildVirtualCollectionFolder(collectionFolderTemplate, lib, serverID)
+				if err != nil {
+					return err
+				}
+				var vSec map[string]interface{}
+				if err := json.Unmarshal(latestTemplate, &vSec); err != nil || vSec == nil {
+					vSec = map[string]interface{}{
+						"Monitor":               []string{"markplayed", "videoplayback"},
+						"ItemTypes":             []string{},
+						"ExcludedFolders":       []string{},
+						"CardSizeOffset":        0,
+						"IncludeNextUpInResume": true,
+					}
+				}
+				queryObj := map[string]interface{}{
+					"StudioIds":       []string{},
+					"TagIds":          []string{},
+					"GenreIds":        []string{},
+					"CollectionTypes": []string{},
+				}
+				if lib.Source.Type != sourceDailyPicks {
+					queryObj["IsPlayed"] = false
+				}
+				delete(vSec, "CollectionType")
+				vSec["Name"] = formatVirtualLatestSectionName(lib, lang)
+				vSec["Id"] = "latestmedia_" + id
+				vSec["SectionType"] = "latestmedia"
+				vSec["ParentItem"] = parentItem
+				vSec["ParentId"] = id
+				vSec["Query"] = queryObj
+				setVirtualCollectionType(vSec, lib.CollectionType)
+				encoded, err := json.Marshal(vSec)
+				if err != nil {
+					return err
+				}
+				result = append(result, encoded)
+			}
+		}
+		collectionType := meta.CollectionType
+		if collectionType == "" {
+			collectionType = meta.ParentItem.CollectionType
+		}
+		if !hideAll && !slices.Contains(config.Hide, collectionType) {
+			result = append(result, rawSec)
+		} else {
+			hiddenAny = true
+		}
+	}
+	if !insertedVirtual && !hiddenAny {
+		return nil
+	}
+
+	newBody, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}

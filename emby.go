@@ -123,13 +123,13 @@ var errSourceFilterConflict = errors.New("request filter conflicts with the virt
 
 // 获取 userId
 func getUserId(req *http.Request) string {
-	path := req.URL.Path
-	start := strings.LastIndex(path, "/Users/")
-	if start < 0 {
-		return ""
+	parts := strings.Split(req.URL.Path, "/")
+	for i := len(parts) - 2; i >= 0; i-- {
+		if strings.EqualFold(parts[i], "Users") {
+			return parts[i+1]
+		}
 	}
-	userID, _, _ := strings.Cut(path[start+len("/Users/"):], "/")
-	return userID
+	return ""
 }
 
 // 拼接 Emby API URL
@@ -332,6 +332,11 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 	}
 
 	var dailyOrderIDs []string
+	dailyManualPage := false
+	dailyStartIndex := 0
+	dailyHasLimit := false
+	dailyLimit := 0
+	dailyEmptyResult := false
 	if lib.Source.Type == sourceDailyPicks {
 		ids, err := fetchDailyPicksIDs(ctx, lib.Source.ID, getUserId(originalReq), config.EmbyApiKey)
 		if err != nil {
@@ -345,12 +350,8 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 			return nil, errors.New("failed to fetch daily picks ids")
 		}
 		if len(ids) == 0 {
-			return map[string]interface{}{
-				"Items":            []interface{}{},
-				"TotalRecordCount": 0,
-			}, nil
-		}
-		if reqIDs := query.Get("Ids"); reqIDs != "" {
+			dailyEmptyResult = true
+		} else if reqIDs := query.Get("Ids"); reqIDs != "" {
 			allowed := make(map[string]struct{}, len(ids))
 			for _, id := range ids {
 				allowed[id] = struct{}{}
@@ -363,17 +364,41 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 				}
 			}
 			if len(filtered) == 0 {
-				return map[string]interface{}{
-					"Items":            []interface{}{},
-					"TotalRecordCount": 0,
-				}, nil
+				dailyEmptyResult = true
+			} else {
+				ids = filtered
 			}
-			ids = filtered
 		}
-		dailyOrderIDs = ids
-		query.Set("Ids", strings.Join(ids, ","))
-		query.Set("Recursive", "true")
-		query.Set("GroupItemsIntoCollections", "false")
+		if dailyEmptyResult {
+			// Verify client credentials against upstream before returning an empty 200 OK.
+			query = url.Values{
+				"Limit":                  {"0"},
+				"EnableTotalRecordCount": {"false"},
+			}
+		} else {
+			dailyOrderIDs = ids
+			query.Set("Ids", strings.Join(ids, ","))
+			query.Set("Recursive", "true")
+			query.Set("GroupItemsIntoCollections", "false")
+			if queryValue(originalQuery, "SortBy") == "" {
+				// Fetch the full bounded candidate set so pagination preserves DailyPicks ranking.
+				if rawStart := query.Get("StartIndex"); rawStart != "" {
+					if n, err := strconv.Atoi(rawStart); err == nil && n > 0 {
+						dailyStartIndex = n
+					}
+					query.Del("StartIndex")
+					dailyManualPage = true
+				}
+				if rawLimit := query.Get("Limit"); rawLimit != "" {
+					if n, err := strconv.Atoi(rawLimit); err == nil && n >= 0 {
+						dailyHasLimit = true
+						dailyLimit = n
+					}
+					query.Del("Limit")
+					dailyManualPage = true
+				}
+			}
+		}
 	} else {
 		lib.Source.apply(query)
 	}
@@ -398,6 +423,12 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 		// A transport error can include the upstream URL and its API key.
 		return nil, errors.New("failed to fetch virtual library items")
 	}
+	if dailyEmptyResult {
+		return map[string]interface{}{
+			"Items":            []interface{}{},
+			"TotalRecordCount": 0,
+		}, nil
+	}
 	items, ok := data["Items"].([]interface{})
 	if !ok {
 		return nil, errors.New("invalid virtual library item list")
@@ -408,7 +439,23 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 		}
 	}
 	if len(dailyOrderIDs) > 0 && queryValue(originalQuery, "SortBy") == "" {
-		data["Items"] = reorderItemsByIDs(items, dailyOrderIDs)
+		ordered := reorderItemsByIDs(items, dailyOrderIDs)
+		total := len(ordered)
+		if dailyManualPage {
+			start := dailyStartIndex
+			if start > total {
+				start = total
+			}
+			end := total
+			if dailyHasLimit && dailyLimit < end-start {
+				end = start + dailyLimit
+			}
+			ordered = ordered[start:end]
+		}
+		data["Items"] = ordered
+		if _, hasTotal := data["TotalRecordCount"]; hasTotal {
+			data["TotalRecordCount"] = total
+		}
 	}
 	return data, nil
 }

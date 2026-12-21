@@ -20,11 +20,14 @@ import (
 )
 
 var (
-	hookViewsRe       = regexp.MustCompile(`/Users/[^/]+/Views$`)
-	hookLatestRe      = regexp.MustCompile(`/Users/[^/]+/Items/Latest$`)
-	hookDetailsRe     = regexp.MustCompile(`/Users/[^/]+/Items$`)
-	hookDetailIntroRe = regexp.MustCompile(`/Users/[^/]+/Items/\d+$`)
-	hookImageRe       = regexp.MustCompile(`/Items/(\d+)/Images/[Pp]rimary$`)
+	hookViewsRe         = regexp.MustCompile(`/Users/[^/]+/Views$`)
+	hookHomeSectionsRe  = regexp.MustCompile(`(?i)/Users/[^/]+/HomeSections$`)
+	hookSectionViewsRe  = regexp.MustCompile(`(?i)/Users/[^/]+/Sections/(?:smalllibrarytiles|librarytiles|librarybuttons|userviews)/Items$`)
+	hookSectionLatestRe = regexp.MustCompile(`(?i)/Users/[^/]+/Sections/latestmedia_(\d+)/Items$`)
+	hookLatestRe        = regexp.MustCompile(`/Users/[^/]+/Items/Latest$`)
+	hookDetailsRe       = regexp.MustCompile(`/Users/[^/]+/Items$`)
+	hookDetailIntroRe   = regexp.MustCompile(`/Users/[^/]+/Items/\d+$`)
+	hookImageRe         = regexp.MustCompile(`/Items/(\d+)/Images/[Pp]rimary$`)
 )
 
 type ResponseHook struct {
@@ -34,6 +37,9 @@ type ResponseHook struct {
 
 var responseHooks = []ResponseHook{
 	{hookViewsRe, hookViews},
+	{hookHomeSectionsRe, hookHomeSections},
+	{hookSectionViewsRe, hookViews},
+	{hookSectionLatestRe, hookSectionLatest},
 	{hookLatestRe, hookLatest},
 	{hookDetailsRe, hookDetails},
 	{hookDetailIntroRe, hookDetailIntro},
@@ -41,6 +47,22 @@ var responseHooks = []ResponseHook{
 }
 
 type upstreamStartKey struct{}
+
+type sectionViewsPageKey struct{}
+
+type sectionViewsPage struct {
+	startIndex int
+	hasLimit   bool
+	limit      int
+}
+
+func deleteQueryKeyFold(query url.Values, target string) {
+	for k := range query {
+		if strings.EqualFold(k, target) {
+			delete(query, k)
+		}
+	}
+}
 
 func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(target)
@@ -50,9 +72,38 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
 		req.Host = target.Host
-		if req.Method == http.MethodGet && (hookLatestRe.MatchString(req.URL.Path) || hookDetailsRe.MatchString(req.URL.Path)) {
-			if _, ok := libraryMap[queryValue(req.URL.Query(), "ParentId")]; ok {
-				*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
+		if req.Method == http.MethodGet {
+			if hookLatestRe.MatchString(req.URL.Path) || hookDetailsRe.MatchString(req.URL.Path) {
+				if _, ok := libraryMap[queryValue(req.URL.Query(), "ParentId")]; ok {
+					*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
+				}
+			} else if m := hookSectionLatestRe.FindStringSubmatch(req.URL.Path); len(m) == 2 {
+				if _, ok := libraryMap[m[1]]; ok {
+					*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
+				}
+			} else if hookSectionViewsRe.MatchString(req.URL.Path) && (len(config.Library) > 0 || len(config.Hide) > 0) {
+				q := req.URL.Query()
+				page := sectionViewsPage{}
+				stripped := false
+				if rawStart := queryValue(q, "StartIndex"); rawStart != "" {
+					if n, err := strconv.Atoi(rawStart); err == nil && n > 0 {
+						page.startIndex = n
+					}
+					deleteQueryKeyFold(q, "StartIndex")
+					stripped = true
+				}
+				if rawLimit := queryValue(q, "Limit"); rawLimit != "" {
+					if n, err := strconv.Atoi(rawLimit); err == nil && n >= 0 {
+						page.hasLimit = true
+						page.limit = n
+					}
+					deleteQueryKeyFold(q, "Limit")
+					stripped = true
+				}
+				if stripped {
+					req.URL.RawQuery = q.Encode()
+					*req = *req.WithContext(context.WithValue(req.Context(), sectionViewsPageKey{}, page))
+				}
 			}
 		}
 
@@ -84,14 +135,14 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 }
 
 func modifyResponse(resp *http.Response) error {
-	// Emby 4.8 can return 500 when looking up a synthetic ID's primary image.
-	coverLookupFailed := resp.StatusCode == http.StatusInternalServerError
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound && !coverLookupFailed {
+	// Emby 4.8/4.10 can return 500 when looking up a synthetic ID's primary image or HomeSection latestmedia items.
+	syntheticLookupFailed := resp.StatusCode == http.StatusInternalServerError
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound && !syntheticLookupFailed {
 		return nil
 	}
 	method := resp.Request.Method
 	for _, hook := range responseHooks {
-		if coverLookupFailed && hook.Pattern != hookImageRe {
+		if syntheticLookupFailed && hook.Pattern != hookImageRe && hook.Pattern != hookSectionLatestRe {
 			continue
 		}
 		if method != http.MethodGet && !(method == http.MethodHead && hook.Pattern == hookImageRe) {
@@ -144,6 +195,8 @@ func replaceResponse(resp *http.Response, status int, body []byte, contentType s
 		resp.Header.Del("Content-Encoding")
 	}
 	if resp.Body != nil {
+		// Drain small unread upstream bodies (e.g., 404/500 responses) so HTTP keep-alive connections can be reused.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 	}
 	resp.Body = http.NoBody

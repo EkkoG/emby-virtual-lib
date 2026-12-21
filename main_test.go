@@ -646,7 +646,7 @@ func TestVirtualLookupDoesNotFallBackToInstanceKey(t *testing.T) {
 	testLibraries(t, lib)
 	config.EmbyApiKey = instanceKey
 	id := HashNameToID(lib.Name)
-	for _, endpoint := range []string{"/Items", "/Items/Latest"} {
+	for _, endpoint := range []string{"/Items", "/Items/Latest", "/Sections/latestmedia_" + id + "/Items"} {
 		for _, tc := range []struct {
 			name, token string
 			status      int
@@ -667,6 +667,11 @@ func TestVirtualLookupDoesNotFallBackToInstanceKey(t *testing.T) {
 					if got := r.Header.Get("X-Emby-Token"); got != tc.token {
 						t.Error("client token differs")
 					}
+					if strings.Contains(r.URL.Path, "/Sections/latestmedia_"+id+"/Items") {
+						w.WriteHeader(http.StatusInternalServerError)
+						io.WriteString(w, "synthetic section lookup failed")
+						return
+					}
 					if query.Get("ParentId") == id {
 						http.NotFound(w, r)
 						return
@@ -676,7 +681,11 @@ func TestVirtualLookupDoesNotFallBackToInstanceKey(t *testing.T) {
 					}
 					w.WriteHeader(tc.status)
 				})
-				req := httptest.NewRequest(http.MethodGet, "/emby/Users/user"+endpoint+"?ParentId="+id, nil)
+				reqPath := "/emby/Users/user" + endpoint
+				if !strings.Contains(endpoint, "/Sections/") {
+					reqPath += "?ParentId=" + id
+				}
+				req := httptest.NewRequest(http.MethodGet, reqPath, nil)
 				if tc.token != "" {
 					req.Header.Set("X-Emby-Token", tc.token)
 				}
@@ -688,6 +697,42 @@ func TestVirtualLookupDoesNotFallBackToInstanceKey(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("daily_picks empty or filtered still verifies client auth", func(t *testing.T) {
+		dailyPicksCacheMu.Lock()
+		dailyPicksCache = map[string]dailyPicksCacheEntry{}
+		dailyPicksCacheMu.Unlock()
+
+		dailyLib := Library{Name: "DailyAuth", Source: LibrarySource{Type: sourceDailyPicks, ID: "rule_empty"}}
+		testLibraries(t, dailyLib)
+		config.EmbyApiKey = instanceKey
+		dailyID := HashNameToID(dailyLib.Name)
+
+		proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/emby/DailyPicks/UserPicks" {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"RuleId":"rule_empty","ItemIds":[]}`)
+				return
+			}
+			if strings.Contains(r.URL.Path, "/Sections/latestmedia_"+dailyID+"/Items") {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if strings.Contains(r.URL.RawQuery, instanceKey) || strings.Contains(fmt.Sprint(r.Header), instanceKey) {
+				t.Error("instance key leaked to user items auth check")
+			}
+			w.Header().Set("WWW-Authenticate", `Emby realm="test"`)
+			w.WriteHeader(http.StatusForbidden)
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/emby/Users/userA/Sections/latestmedia_"+dailyID+"/Items?Ids=999", nil)
+		req.Header.Set("X-Emby-Token", clientToken)
+		got := httptest.NewRecorder()
+		proxy.ServeHTTP(got, req)
+		if got.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403; body = %s", got.Code, got.Body.String())
+		}
+	})
 }
 
 func TestVirtualResourceResponseBoundary(t *testing.T) {
@@ -848,5 +893,213 @@ func TestDailyPicksVirtualLibrary(t *testing.T) {
 
 	if !seenPickA || !seenPickB || !seenCoverPick {
 		t.Fatalf("missing expected daily_picks calls: A=%v B=%v cover=%v", seenPickA, seenPickB, seenCoverPick)
+	}
+}
+
+func TestEmby410HomeSectionsAndSectionItems(t *testing.T) {
+	dailyPicksCacheMu.Lock()
+	dailyPicksCache = map[string]dailyPicksCacheEntry{}
+	dailyPicksCacheMu.Unlock()
+
+	forYou := Library{
+		Name:           "为你推荐",
+		CollectionType: collectionMixed,
+		Source:         LibrarySource{Type: sourceDailyPicks, ID: "today001"},
+	}
+	scifi := Library{
+		Name:           "悬疑剧",
+		CollectionType: collectionTVShows,
+		Source:         LibrarySource{Type: sourceLibrary, ID: "1241"},
+	}
+	testLibraries(t, forYou, scifi)
+	config.EmbyApiKey = "test-api-key"
+	forYouID := HashNameToID(forYou.Name)
+	scifiID := HashNameToID(scifi.Name)
+
+	proxy := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.EqualFold(r.URL.Path, "/emby/Users/userA/HomeSections"):
+			if q.Get("mode") == "no_latest" {
+				io.WriteString(w, `[{"Name":"我的媒体","Id":"smalllibrarytiles","SectionType":"userviews"},{"Name":"继续观看","Id":"resume","SectionType":"resume"}]`)
+				return
+			}
+			if q.Get("mode") == "no_server_id" {
+				io.WriteString(w, `[{"Name":"最新国产剧","Id":"latestmedia_1241","SectionType":"latestmedia","CollectionType":"tvshows","ParentId":"1241","ParentItem":{"Id":"1241","Name":"国产剧","Type":"CollectionFolder"}}]`)
+				return
+			}
+			// Note: latestmedia_4 omits top-level CollectionType and relies on ParentItem.CollectionType fallback;
+			// latestmedia_1241 includes FutureField to verify template cloning preserves future Emby fields.
+			io.WriteString(w, `[
+				{"Name":"我的媒体","Id":"smalllibrarytiles","SectionType":"userviews"},
+				{"Name":"继续观看","Id":"resume","SectionType":"resume"},
+				{"Name":"最新华语电影","Id":"latestmedia_4","SectionType":"latestmedia","ParentId":"4","ParentItem":{"Id":"4","Name":"华语电影","ServerId":"srv410","Type":"CollectionFolder","CollectionType":"movies"},"FutureField":"keepme"},
+				{"Name":"最新国产剧","Id":"latestmedia_1241","SectionType":"latestmedia","CollectionType":"tvshows","ParentId":"1241","ParentItem":{"Id":"1241","Name":"国产剧","ServerId":"srv410","Type":"CollectionFolder","CollectionType":"tvshows"},"FutureField":"keepme"}
+			]`)
+		case strings.EqualFold(r.URL.Path, "/emby/Users/userA/Sections/smalllibrarytiles/Items") ||
+			strings.EqualFold(r.URL.Path, "/emby/Users/userA/Sections/userviews/Items"):
+			// Proxy must strip StartIndex/Limit for exact combined pagination.
+			if q.Has("StartIndex") || q.Has("Limit") {
+				t.Errorf("expected StartIndex/Limit stripped upstream for section views, got %s", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{"Items":[
+				{"Id":"4","Name":"华语电影","Type":"CollectionFolder","CollectionType":"movies","ServerId":"srv410"},
+				{"Id":"1241","Name":"国产剧","Type":"CollectionFolder","CollectionType":"tvshows","ServerId":"srv410"},
+				{"Id":"1242","Name":"美剧","Type":"CollectionFolder","CollectionType":"tvshows","ServerId":"srv410"},
+				{"Id":"1243","Name":"日韩剧","Type":"CollectionFolder","CollectionType":"tvshows","ServerId":"srv410"}
+			],"TotalRecordCount":4}`)
+		case strings.EqualFold(r.URL.Path, "/emby/Users/userA/Sections/latestmedia_"+forYouID+"/Items"):
+			// Upstream Emby 4.10 returns HTTP 500 for synthetic latestmedia_<virtualId>
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, "Object reference not set to an instance of an object.")
+		case strings.EqualFold(r.URL.Path, "/emby/Users/userA/Sections/latestmedia_1241/Items"):
+			io.WriteString(w, `{"Items":[{"Id":"900","Name":"Native Show"}],"TotalRecordCount":1}`)
+		case strings.EqualFold(r.URL.Path, "/emby/Users/userA/Sections/latestmedia_999999/Items"):
+			// Unknown non-virtual ID 500 must pass through untouched
+			w.WriteHeader(http.StatusInternalServerError)
+			io.WriteString(w, "upstream failure")
+		case r.URL.Path == "/emby/DailyPicks/UserPicks":
+			io.WriteString(w, `{"RuleId":"today001","Personalized":true,"ItemIds":["50","40","30","20","10"]}`)
+		case r.URL.Path == "/emby/Users/userA/Items" && q.Get("Ids") == "50,40,30,20,10":
+			// Upstream must not receive StartIndex/Limit when SortBy is empty so rank ordering is preserved.
+			if q.Has("StartIndex") || q.Has("Limit") {
+				t.Errorf("expected StartIndex/Limit omitted for ranked daily_picks lookup, got %s", r.URL.RawQuery)
+			}
+			// Return scrambled order to verify rank preservation + accurate pagination slicing.
+			io.WriteString(w, `{"Items":[{"Id":"10","Name":"M10"},{"Id":"20","Name":"M20"},{"Id":"30","Name":"M30"},{"Id":"40","Name":"M40"},{"Id":"50","Name":"M50"}],"TotalRecordCount":5}`)
+		default:
+			io.WriteString(w, `{"Items":[],"TotalRecordCount":0}`)
+		}
+	})
+
+	// 1. Exact pagination on Sections/smalllibrarytiles/Items (2 virtual + 3 visible native = 5 total)
+	type tilesPayload struct {
+		Items            []struct{ Id, Name, ServerId string }
+		TotalRecordCount int
+	}
+	checkTilesPage := func(path string, wantIDs []string, wantTotal int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s status = %d %s", path, rec.Code, rec.Body.String())
+		}
+		var payload tilesPayload
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.TotalRecordCount != wantTotal || len(payload.Items) != len(wantIDs) {
+			t.Fatalf("%s got %d items total=%d, want %d items total=%d: %+v", path, len(payload.Items), payload.TotalRecordCount, len(wantIDs), wantTotal, payload)
+		}
+		for i, wantID := range wantIDs {
+			if payload.Items[i].Id != wantID {
+				t.Fatalf("%s item[%d].Id = %s, want %s", path, i, payload.Items[i].Id, wantID)
+			}
+		}
+	}
+	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=0&Limit=3", []string{forYouID, scifiID, "1241"}, 5)
+	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=3&Limit=3", []string{"1242", "1243"}, 5)
+	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=10&Limit=3", []string{}, 5)
+	// Overflow-safe Limit=MaxInt must not panic
+	checkTilesPage("/emby/Users/userA/Sections/smalllibrarytiles/Items?StartIndex=1&Limit=9223372036854775807", []string{scifiID, "1241", "1242", "1243"}, 5)
+	// Case-insensitive + userviews section ID
+	checkTilesPage("/emby/users/userA/sections/userviews/items?Limit=2", []string{forYouID, scifiID}, 5)
+
+	// 2. HomeSections injects virtual latestmedia sections, hides movies via ParentItem fallback,
+	// clones template fields, and honors header language (X-Emby-Language / Accept-Language).
+	reqHS := httptest.NewRequest("GET", "/emby/users/userA/homesections?displayMode=mobile,desktop", nil)
+	reqHS.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	recHS := httptest.NewRecorder()
+	proxy.ServeHTTP(recHS, reqHS)
+	if recHS.Code != 200 {
+		t.Fatalf("HomeSections status = %d %s", recHS.Code, recHS.Body.String())
+	}
+	var hs []struct {
+		Id          string
+		Name        string
+		SectionType string
+		ParentId    string
+		FutureField string
+		ParentItem  struct {
+			Id       string
+			ServerId string
+		}
+	}
+	if err := json.Unmarshal(recHS.Body.Bytes(), &hs); err != nil {
+		t.Fatal(err)
+	}
+	if len(hs) != 5 {
+		t.Fatalf("expected 5 home sections, got %d: %s", len(hs), recHS.Body.String())
+	}
+	if hs[2].Id != "latestmedia_"+forYouID || hs[2].Name != "为你推荐" || hs[2].ParentItem.ServerId != "srv410" || hs[2].FutureField != "keepme" {
+		t.Fatalf("unexpected virtual daily_picks section: %+v", hs[2])
+	}
+	if hs[3].Id != "latestmedia_"+scifiID || hs[3].Name != "Latest 悬疑剧" || hs[3].FutureField != "keepme" {
+		t.Fatalf("unexpected virtual tv section (en header): %+v", hs[3])
+	}
+	if hs[4].Id != "latestmedia_1241" {
+		t.Fatalf("expected remaining native tv latestmedia_1241, got %+v", hs[4])
+	}
+
+	// 2b. Zero native latestmedia sections passes through untouched
+	recNoLatest := httptest.NewRecorder()
+	proxy.ServeHTTP(recNoLatest, httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?mode=no_latest", nil))
+	if recNoLatest.Code != 200 || strings.Contains(recNoLatest.Body.String(), "latestmedia_") {
+		t.Fatalf("expected untouched response when user disabled latestmedia, got %d %s", recNoLatest.Code, recNoLatest.Body.String())
+	}
+
+	// 2c. Missing ServerId in HomeSections does not inject empty-ServerId virtual sections
+	recNoSrv := httptest.NewRecorder()
+	proxy.ServeHTTP(recNoSrv, httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?mode=no_server_id", nil))
+	if recNoSrv.Code != 200 || strings.Contains(recNoSrv.Body.String(), forYouID) {
+		t.Fatalf("expected no virtual injection when ServerId is empty, got %d %s", recNoSrv.Code, recNoSrv.Body.String())
+	}
+
+	// 3. Sections/latestmedia_<virtualId>/Items preserves DailyPicks rank across horizontal pagination
+	checkSecPage := func(path string, wantIDs []string, wantTotal int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s status = %d %s", path, rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Items            []struct{ Id string }
+			TotalRecordCount int
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("%s expected object response: %v %s", path, err, rec.Body.String())
+		}
+		if payload.TotalRecordCount != wantTotal || len(payload.Items) != len(wantIDs) {
+			t.Fatalf("%s got %d items total=%d, want %d total=%d: %+v", path, len(payload.Items), payload.TotalRecordCount, len(wantIDs), wantTotal, payload)
+		}
+		for i, wantID := range wantIDs {
+			if payload.Items[i].Id != wantID {
+				t.Fatalf("%s item[%d].Id = %s, want %s", path, i, payload.Items[i].Id, wantID)
+			}
+		}
+	}
+	checkSecPage("/emby/Users/userA/Sections/latestmedia_"+forYouID+"/Items?StartIndex=0&Limit=2", []string{"50", "40"}, 5)
+	checkSecPage("/emby/users/userA/sections/latestmedia_"+forYouID+"/items?StartIndex=2&Limit=2", []string{"30", "20"}, 5)
+	checkSecPage("/emby/Users/userA/Sections/latestmedia_"+forYouID+"/Items?StartIndex=4&Limit=2", []string{"10"}, 5)
+	// Overflow-safe Limit=MaxInt on ranked daily_picks pagination
+	checkSecPage("/emby/Users/userA/Sections/latestmedia_"+forYouID+"/Items?StartIndex=1&Limit=9223372036854775807", []string{"40", "30", "20", "10"}, 5)
+
+	// Unicode prefix (U+0130 İ expands in UTF-8 when lowercased) must not panic in getUserId
+	if got := getUserId(httptest.NewRequest("GET", "/İİ/users/userA/Sections/latestmedia_"+forYouID+"/Items", nil)); got != "userA" {
+		t.Fatalf("getUserId with Unicode prefix = %q, want userA", got)
+	}
+
+	// 4. Native latestmedia_1241 passes through; unknown non-virtual 500 passes through
+	recNative := httptest.NewRecorder()
+	proxy.ServeHTTP(recNative, httptest.NewRequest("GET", "/emby/Users/userA/Sections/latestmedia_1241/Items?Limit=12", nil))
+	if recNative.Code != 200 || !strings.Contains(recNative.Body.String(), "Native Show") {
+		t.Fatalf("native latestmedia should pass through: %d %s", recNative.Code, recNative.Body.String())
+	}
+	recErr := httptest.NewRecorder()
+	proxy.ServeHTTP(recErr, httptest.NewRequest("GET", "/emby/Users/userA/Sections/latestmedia_999999/Items?Limit=12", nil))
+	if recErr.Code != 500 {
+		t.Fatalf("non-virtual 500 must pass through, got %d", recErr.Code)
 	}
 }
