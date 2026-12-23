@@ -28,20 +28,21 @@ type Library struct {
 }
 
 type HomeSectionConfig struct {
-	Enabled           *bool    `yaml:"enabled"`
-	InViews           *bool    `yaml:"in_views"`
-	Title             string   `yaml:"title"`
-	Subtitle          string   `yaml:"subtitle"`
-	ViewType          string   `yaml:"view_type"`
-	Position          string   `yaml:"position"`
-	ImageType         string   `yaml:"image_type"`
-	CardSizeOffset    *int     `yaml:"card_size_offset"`
-	ScrollDirection   string   `yaml:"scroll_direction"`
-	DisplayModes      []string `yaml:"display_modes"`
-	RefreshIntervalMs *int     `yaml:"refresh_interval_ms"`
-	SortBy            string   `yaml:"sort_by"`
-	SortOrder         string   `yaml:"sort_order"`
-	IsPlayed          *bool    `yaml:"is_played"`
+	Enabled              *bool    `yaml:"enabled"`
+	InViews              *bool    `yaml:"in_views"`
+	Title                string   `yaml:"title"`
+	Subtitle             string   `yaml:"subtitle"`
+	ViewType             string   `yaml:"view_type"`
+	Position             string   `yaml:"position"`
+	ImageType            string   `yaml:"image_type"`
+	MobileSpotlightImage string   `yaml:"mobile_spotlight_image"`
+	CardSizeOffset       *int     `yaml:"card_size_offset"`
+	ScrollDirection      string   `yaml:"scroll_direction"`
+	DisplayModes         []string `yaml:"display_modes"`
+	RefreshIntervalMs    *int     `yaml:"refresh_interval_ms"`
+	SortBy               string   `yaml:"sort_by"`
+	SortOrder            string   `yaml:"sort_order"`
+	IsPlayed             *bool    `yaml:"is_played"`
 }
 
 type LibrarySource struct {
@@ -180,6 +181,17 @@ func (h *HomeSectionConfig) validate() error {
 	default:
 		return fmt.Errorf("image_type must be Primary or Thumb")
 	}
+	switch strings.ToLower(strings.TrimSpace(h.MobileSpotlightImage)) {
+	case "":
+		h.MobileSpotlightImage = ""
+	case "primary":
+		if h.ViewType != "spotlight" {
+			return fmt.Errorf("mobile_spotlight_image is only valid when view_type is spotlight")
+		}
+		h.MobileSpotlightImage = "Primary"
+	default:
+		return fmt.Errorf("mobile_spotlight_image must be Primary")
+	}
 	if h.CardSizeOffset != nil && (*h.CardSizeOffset < -2 || *h.CardSizeOffset > 2) {
 		return fmt.Errorf("card_size_offset must be between -2 and 2")
 	}
@@ -236,6 +248,10 @@ func (l Library) homeSectionPosition() string {
 		return l.HomeSection.Position
 	}
 	return homePosBeforeLatest
+}
+
+func (l Library) useMobileSpotlightPrimary() bool {
+	return l.HomeSection != nil && l.HomeSection.ViewType == "spotlight" && l.HomeSection.MobileSpotlightImage == "Primary"
 }
 
 func (l Library) matchesDisplayMode(rawDisplayModes []string) bool {

@@ -76,6 +76,7 @@ library:
     - `view_type`：展示形态，支持 `cards`（默认卡片）、`spotlight`（焦点大图轮播）、`buttons`（按钮）、`list`（列表）。配合 `position: top` 使用 `spotlight` 可渲染为首页顶部大图轮播横幅。
     - `position`：在首页中的位置，支持 `top`（顶部第 1 位）、`before_latest`（默认，原生最新行之前）、`after_latest`（原生最新行之后）、`bottom`（最底部）。
     - `image_type`：卡片图片样式，支持 `Primary`（竖版海报）或 `Thumb`（横版缩略图）。
+    - `mobile_spotlight_image`：仅 `view_type: spotlight` 可用，支持设为 `Primary`——手机竖屏访问顶部焦点轮播时自动改用高清竖版海报（保留 Logo），桌面/平板/电视端仍保持 16:9 横版背景图。
     - `card_size_offset`：卡片大小微调，范围 `-2` 到 `2`。
     - `scroll_direction`：滚动方向，支持 `Horizontal` 或 `Vertical`。
     - `display_modes`：限制生效的客户端类型，可组合 `mobile`、`desktop`、`tv`；留空表示全端生效。

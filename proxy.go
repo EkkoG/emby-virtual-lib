@@ -23,7 +23,7 @@ var (
 	hookViewsRe         = regexp.MustCompile(`/Users/[^/]+/Views$`)
 	hookHomeSectionsRe  = regexp.MustCompile(`(?i)/Users/[^/]+/HomeSections$`)
 	hookSectionViewsRe  = regexp.MustCompile(`(?i)/Users/[^/]+/Sections/(?:smalllibrarytiles|librarytiles|librarybuttons|userviews)/Items$`)
-	hookSectionLatestRe = regexp.MustCompile(`(?i)/Users/[^/]+/Sections/latestmedia_(\d+)/Items$`)
+	hookSectionLatestRe = regexp.MustCompile(`(?i)/Users/[^/]+/Sections/latestmedia_(\d+)(_mobile)?/Items$`)
 	hookLatestRe        = regexp.MustCompile(`/Users/[^/]+/Items/Latest$`)
 	hookDetailsRe       = regexp.MustCompile(`/Users/[^/]+/Items$`)
 	hookDetailIntroRe   = regexp.MustCompile(`/Users/[^/]+/Items/\d+$`)
@@ -61,7 +61,7 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 				if _, ok := libraryMap[queryValue(req.URL.Query(), "ParentId")]; ok {
 					*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
 				}
-			} else if m := hookSectionLatestRe.FindStringSubmatch(req.URL.Path); len(m) == 2 {
+			} else if m := hookSectionLatestRe.FindStringSubmatch(req.URL.Path); len(m) >= 2 {
 				if _, ok := libraryMap[m[1]]; ok {
 					*req = *req.WithContext(context.WithValue(req.Context(), upstreamStartKey{}, time.Now()))
 				}
@@ -96,14 +96,19 @@ func newEmbyProxy(target *url.URL) *httputil.ReverseProxy {
 }
 
 func modifyResponse(resp *http.Response) error {
-	// Emby 4.8/4.10 can return 500 when looking up a synthetic ID's primary image or HomeSection latestmedia items.
+	// Emby 4.8/4.10 can return 500 (or 400 on non-numeric section IDs like latestmedia_<id>_mobile)
+	// when looking up a synthetic ID's primary image or HomeSection latestmedia items.
 	syntheticLookupFailed := resp.StatusCode == http.StatusInternalServerError
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound && !syntheticLookupFailed {
+	syntheticSectionBadRequest := resp.StatusCode == http.StatusBadRequest
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound && !syntheticLookupFailed && !syntheticSectionBadRequest {
 		return nil
 	}
 	method := resp.Request.Method
 	for _, hook := range responseHooks {
 		if syntheticLookupFailed && hook.Pattern != hookImageRe && hook.Pattern != hookSectionLatestRe {
+			continue
+		}
+		if syntheticSectionBadRequest && hook.Pattern != hookSectionLatestRe {
 			continue
 		}
 		if method != http.MethodGet && !(method == http.MethodHead && hook.Pattern == hookImageRe) {

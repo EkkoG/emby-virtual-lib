@@ -69,6 +69,14 @@ library:
   - `source.type` and `source.id`: Required. Use the ID of an existing Emby library or collection. `library` searches the folders in a native library. `collection_members` reads the direct members of a native collection.
   - `source.filter`: Optional for `library`. Set the `type` to `tag`, `genre`, `studio`, or `person`. Set `id` to one Emby ID.
   - `image`: Optional path to a custom cover image.
+  - `home_section`: (optional, primarily for Emby 4.10+ Home Sections) Customize home section placement and appearance:
+    - `enabled` / `in_views`: Control visibility in 4.10 home sections and "My Media" tiles (both default `true`).
+    - `title` / `subtitle`: Custom section title and subtitle.
+    - `view_type`: `cards` (default), `spotlight`, `buttons`, or `list`.
+    - `position`: `top`, `before_latest` (default), `after_latest`, or `bottom`.
+    - `image_type`: `Primary` or `Thumb`.
+    - `mobile_spotlight_image`: Valid only when `view_type: spotlight`. Set to `Primary` so phone clients render portrait `Primary` posters (preserving `Logo`) in Emby 4.10's portrait spotlight banner while desktop, tablet, and TV clients keep 16:9 backdrops.
+    - `card_size_offset` (`-2`..`2`), `scroll_direction` (`Horizontal`/`Vertical`), `display_modes` (`mobile`/`desktop`/`tv`), `refresh_interval_ms` (`>= 10000`), `sort_by`, `sort_order`, `is_played`.
 
 A TV library shows series by default. Use the original Emby item IDs to open seasons and episodes. Virtual lists and Latest show individual items. Collection grouping is available in native Emby views. A client filter that conflicts with the configured filter gives HTTP 400. Emby can return an empty list when you use `Ids` in a collection query. Use the original Emby item ID to open the item.
 
@@ -164,8 +172,8 @@ server {
     listen 80;
     server_name your.domain.com;
 
-        # only proxy /emby/Users/<id>/Views、/Items、/Items/Latest to emby-virtual-lib
-        location ~ /Users/[^/]+/(Views|Items|Items/Latest) {
+        # only proxy /emby/Users/<id>/Views, /HomeSections, /Sections/.../Items, /Items, /Items/Latest to emby-virtual-lib
+        location ~* /Users/[^/]+/(Views|HomeSections|Sections/[^/]+/Items|Items|Items/Latest) {
                 proxy_pass http://emby_virtual_lib;
                 proxy_redirect          off;
                 proxy_buffering         off;

@@ -109,7 +109,7 @@ func hookDetails(resp *http.Response) error {
 		}
 		return nil
 	}
-	return respondVirtualItems(resp, lib, "items", false, false)
+	return respondVirtualItems(resp, lib, "items", false, false, false)
 }
 
 func isLibraryHomeQuery(query url.Values) bool {
@@ -139,22 +139,24 @@ func hookLatest(resp *http.Response) error {
 	if !ok {
 		return nil
 	}
-	return respondVirtualItems(resp, lib, "latest", true, true)
+	return respondVirtualItems(resp, lib, "latest", true, true, false)
 }
 
 func hookSectionLatest(resp *http.Response) error {
 	m := hookSectionLatestRe.FindStringSubmatch(resp.Request.URL.Path)
-	if len(m) != 2 {
+	if len(m) < 2 {
 		return nil
 	}
 	lib, ok := libraryMap[m[1]]
 	if !ok {
 		return nil
 	}
-	return respondVirtualItems(resp, lib, "section_latest", true, false)
+	isMobile := len(m) >= 3 && strings.EqualFold(m[2], "_mobile")
+	preferMobilePoster := isMobile && lib.useMobileSpotlightPrimary()
+	return respondVirtualItems(resp, lib, "section_latest", true, false, preferMobilePoster)
 }
 
-func respondVirtualItems(resp *http.Response, lib Library, routeLabel string, latestDefaults bool, unwrapItems bool) error {
+func respondVirtualItems(resp *http.Response, lib Library, routeLabel string, latestDefaults bool, unwrapItems bool, preferMobilePoster bool) error {
 	start := time.Now()
 	fields := log.Fields{"route": routeLabel, "initial_status": resp.StatusCode}
 	firstStart, _ := resp.Request.Context().Value(upstreamStartKey{}).(time.Time)
@@ -187,7 +189,7 @@ func respondVirtualItems(resp *http.Response, lib Library, routeLabel string, la
 			}
 		}
 	}
-	data, lookupErr := getItems(lib, resp.Request, defaults)
+	data, lookupErr := getItems(lib, resp.Request, defaults, preferMobilePoster)
 	rewriteStart := time.Now()
 	fields["lookup_ms"] = rewriteStart.Sub(start).Milliseconds()
 	var err error
@@ -210,8 +212,14 @@ func respondVirtualItems(resp *http.Response, lib Library, routeLabel string, la
 			result = "lookup_error"
 		}
 	case unwrapItems:
+		if preferMobilePoster {
+			preferPrimaryPosterForMobileSpotlight(data)
+		}
 		err = writeVirtualItems(resp, data["Items"])
 	default:
+		if preferMobilePoster {
+			preferPrimaryPosterForMobileSpotlight(data)
+		}
 		err = writeVirtualItems(resp, data)
 	}
 	elapsed := time.Since(firstStart)
@@ -449,7 +457,7 @@ func formatVirtualLatestSectionName(lib Library, lang string) string {
 	return "最新" + name
 }
 
-func buildVirtualHomeSection(lib Library, latestTemplate json.RawMessage, serverID, lang string, allowParentless bool) (json.RawMessage, bool, error) {
+func buildVirtualHomeSection(lib Library, latestTemplate json.RawMessage, serverID, lang string, allowParentless bool, isMobile bool) (json.RawMessage, bool, error) {
 	id := HashNameToID(lib.Name)
 	var parentItem map[string]interface{}
 	if lib.showInViews() {
@@ -526,7 +534,11 @@ func buildVirtualHomeSection(lib Library, latestTemplate json.RawMessage, server
 		}
 	}
 	vSec["Name"] = title
-	vSec["Id"] = "latestmedia_" + id
+	sectionID := "latestmedia_" + id
+	if isMobile && lib.useMobileSpotlightPrimary() {
+		sectionID += "_mobile"
+	}
+	vSec["Id"] = sectionID
 	vSec["SectionType"] = "latestmedia"
 	if parentItem != nil {
 		vSec["ParentItem"] = parentItem
@@ -641,13 +653,14 @@ func hookHomeSections(resp *http.Response) error {
 
 	hideAll := slices.Contains(config.Hide, "all")
 	lang := requestLanguage(resp.Request)
+	isMobile := isMobilePortraitRequest(resp.Request)
 	result := make([]json.RawMessage, 0, len(sections)+len(config.Library))
 	insertedAny := false
 	hiddenAny := false
 
 	appendVirtual := func(libs []Library, allowParentless bool) error {
 		for _, lib := range libs {
-			encoded, ok, err := buildVirtualHomeSection(lib, latestTemplate, serverID, lang, allowParentless)
+			encoded, ok, err := buildVirtualHomeSection(lib, latestTemplate, serverID, lang, allowParentless, isMobile)
 			if err != nil {
 				return err
 			}
@@ -700,4 +713,209 @@ func hookHomeSections(resp *http.Response) error {
 		return err
 	}
 	return replaceResponse(resp, http.StatusOK, newBody, "application/json")
+}
+
+func extractEmbyAuthField(headerVal, fieldName string) string {
+	if headerVal == "" {
+		return ""
+	}
+	lower := strings.ToLower(headerVal)
+	needle := strings.ToLower(fieldName) + "="
+	idx := 0
+	for {
+		pos := strings.Index(lower[idx:], needle)
+		if pos < 0 {
+			return ""
+		}
+		abs := idx + pos
+		if abs > 0 {
+			prev := lower[abs-1]
+			if prev != ' ' && prev != ',' && prev != ';' && prev != '\t' {
+				idx = abs + len(needle)
+				continue
+			}
+		}
+		// Slice lower directly so multi-byte case expansion (e.g. U+0130) can never mis-slice or panic.
+		rest := strings.TrimSpace(lower[abs+len(needle):])
+		if rest == "" {
+			return ""
+		}
+		var raw string
+		if rest[0] == '"' {
+			if end := strings.IndexByte(rest[1:], '"'); end >= 0 {
+				raw = strings.TrimSpace(rest[1 : 1+end])
+			} else {
+				raw = strings.Trim(rest, "\" ")
+			}
+		} else if end := strings.IndexAny(rest, ",;"); end >= 0 {
+			raw = strings.TrimSpace(rest[:end])
+		} else {
+			raw = strings.TrimSpace(rest)
+		}
+		if unescaped, err := url.PathUnescape(raw); err == nil {
+			return strings.TrimSpace(unescaped)
+		}
+		return raw
+	}
+}
+
+// isMobilePortraitRequest identifies phone clients (iPhone / Android Mobile / Emby for iOS|Android on phones)
+// while excluding desktop browsers, tablets (iPad / Android tablets), and TV clients.
+func isMobilePortraitRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	query := req.URL.Query()
+	var hasMobileMode, hasNonMobileMode bool
+	for _, raw := range queryValuesFold(query, "displayMode") {
+		for _, tok := range strings.Split(raw, ",") {
+			switch strings.ToLower(strings.TrimSpace(tok)) {
+			case "mobile":
+				hasMobileMode = true
+			case "desktop", "tv":
+				hasNonMobileMode = true
+			}
+		}
+	}
+	if !hasMobileMode && hasNonMobileMode {
+		// Explicit displayMode=tv or displayMode=desktop only.
+		return false
+	}
+
+	ua := strings.ToLower(req.Header.Get("User-Agent"))
+	authHeader := firstNonEmpty(
+		req.Header.Get("X-Emby-Authorization"),
+		req.Header.Get("Authorization"),
+		queryValue(query, "X-Emby-Authorization"),
+	)
+	client := strings.ToLower(firstNonEmpty(
+		queryValue(query, "X-Emby-Client"),
+		req.Header.Get("X-Emby-Client"),
+		extractEmbyAuthField(authHeader, "Client"),
+	))
+	device := strings.ToLower(firstNonEmpty(
+		queryValue(query, "X-Emby-Device-Name"),
+		req.Header.Get("X-Emby-Device-Name"),
+		extractEmbyAuthField(authHeader, "Device"),
+	))
+
+	// Always run tablet/TV/desktop exclusions BEFORE accepting displayMode=mobile,
+	// because Emby has no separate tablet displayMode.
+	combined := ua + " " + client + " " + device
+	for _, excl := range []string{
+		"ipad", "tablet", "playbook", "kindle", "sm-t", "sm-x",
+		"matepad", "mi pad", "xiaomi pad", "galaxy tab", "lenovo tb",
+		"macbook", "macintosh",
+		"android tv", "androidtv", "apple tv", "appletv", "tvos",
+		"chromecast", "google tv", "googletv", "bravia", "mibox", "mi box",
+		"smarttv", "tizen", "webos", "roku", "firetv", "fire tv", "shield",
+		"emby theater", "emby for tv",
+	} {
+		if strings.Contains(combined, excl) {
+			return false
+		}
+	}
+
+	if hasMobileMode && !hasNonMobileMode {
+		return true
+	}
+	if strings.TrimSpace(req.Header.Get("Sec-CH-UA-Mobile")) == "?1" {
+		return true
+	}
+	if strings.Contains(ua, "iphone") || strings.Contains(ua, "ipod") ||
+		strings.Contains(device, "iphone") || strings.Contains(device, "ipod") {
+		return true
+	}
+	if strings.Contains(ua, "android") && strings.Contains(ua, "mobile") {
+		return true
+	}
+	if strings.Contains(ua, "windows phone") || strings.Contains(ua, "mobile safari") {
+		return true
+	}
+	if strings.Contains(client, "emby for ios") || strings.Contains(client, "emby for android") {
+		return true
+	}
+	return false
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func jsonFloatValue(raw interface{}) (float64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		return v, true
+	case json.Number:
+		f, err := v.Float64()
+		return f, err == nil
+	case int:
+		return float64(v), true
+	default:
+		return 0, false
+	}
+}
+
+func hasNonEmptyString(m map[string]interface{}, key string) bool {
+	s, ok := m[key].(string)
+	return ok && strings.TrimSpace(s) != ""
+}
+
+func hasPortraitPrimaryPoster(item map[string]interface{}) bool {
+	hasOwnPrimary := hasNonEmptyString(item, "PrimaryImageTag")
+	if !hasOwnPrimary {
+		if tags, ok := item["ImageTags"].(map[string]interface{}); ok {
+			hasOwnPrimary = hasNonEmptyString(tags, "Primary")
+		}
+	}
+	if hasOwnPrimary {
+		if aspect, ok := jsonFloatValue(item["PrimaryImageAspectRatio"]); ok && aspect >= 1.2 {
+			return false
+		}
+		return true
+	}
+	if itemType, _ := item["Type"].(string); strings.EqualFold(itemType, "Episode") {
+		return hasNonEmptyString(item, "SeriesPrimaryImageTag") || hasNonEmptyString(item, "ParentPrimaryImageTag")
+	}
+	return false
+}
+
+// preferPrimaryPosterForMobileSpotlight strips landscape Backdrop/Thumb metadata from spotlight items
+// that have a portrait Primary poster, so Emby 4.10's portrait 2:3 spotlight frame renders the crisp
+// Primary poster (with Logo overlay intact) instead of cropping a 16:9 backdrop.
+func preferPrimaryPosterForMobileSpotlight(data map[string]interface{}) {
+	items, ok := data["Items"].([]interface{})
+	if !ok || len(items) == 0 {
+		return
+	}
+	for _, raw := range items {
+		item, ok := raw.(map[string]interface{})
+		if !ok || !hasPortraitPrimaryPoster(item) {
+			continue
+		}
+		if _, exists := item["BackdropImageTags"]; exists {
+			item["BackdropImageTags"] = []string{}
+		}
+		delete(item, "ParentBackdropImageTags")
+		delete(item, "ParentBackdropItemId")
+		delete(item, "ParentThumbImageTag")
+		delete(item, "ParentThumbItemId")
+		if tags, ok := item["ImageTags"].(map[string]interface{}); ok {
+			if _, hasThumb := tags["Thumb"]; hasThumb {
+				cloned := make(map[string]interface{}, len(tags))
+				for k, v := range tags {
+					if k == "Thumb" {
+						continue
+					}
+					cloned[k] = v
+				}
+				item["ImageTags"] = cloned
+			}
+		}
+	}
 }

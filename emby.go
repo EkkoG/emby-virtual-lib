@@ -298,7 +298,19 @@ var virtualItemQueryParams = []string{
 	"EnableImages", "ImageTypeLimit", "EnableImageTypes", "EnableUserData", "EnableTotalRecordCount",
 }
 
-func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[string]interface{}, error) {
+func appendCSVTokenIfMissing(csv, token string) string {
+	for _, part := range strings.Split(csv, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return csv
+		}
+	}
+	if strings.TrimSpace(csv) == "" {
+		return token
+	}
+	return csv + "," + token
+}
+
+func getItems(lib Library, originalReq *http.Request, defaults url.Values, ensurePortraitFields bool) (map[string]interface{}, error) {
 	ctx, cancel := context.WithTimeout(originalReq.Context(), virtualLookupTimeout)
 	defer cancel()
 	originalQuery := originalReq.URL.Query()
@@ -329,6 +341,12 @@ func getItems(lib Library, originalReq *http.Request, defaults url.Values) (map[
 		if !query.Has(key) {
 			query[key] = values
 		}
+	}
+	if ensurePortraitFields {
+		if imgTypes := query.Get("EnableImageTypes"); strings.TrimSpace(imgTypes) != "" {
+			query.Set("EnableImageTypes", appendCSVTokenIfMissing(imgTypes, "Primary"))
+		}
+		query.Set("Fields", appendCSVTokenIfMissing(query.Get("Fields"), "PrimaryImageAspectRatio"))
 	}
 
 	var dailyOrderIDs []string

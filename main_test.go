@@ -1469,3 +1469,290 @@ library:
 		}
 	})
 }
+
+func TestMobileSpotlightPortraitPosterAdaptation(t *testing.T) {
+	t.Run("config validation", func(t *testing.T) {
+		goodPath := filepath.Join(t.TempDir(), "good_mobile.yaml")
+		goodYAML := `
+emby_server: http://127.0.0.1:8096
+library:
+  - name: 为你推荐
+    collection_type: mixed
+    source: {type: daily_picks, id: "today001"}
+    home_section:
+      view_type: spotlight
+      position: top
+      mobile_spotlight_image: primary
+`
+		if err := os.WriteFile(goodPath, []byte(goodYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(goodPath)
+		if err != nil {
+			t.Fatalf("LoadConfig failed: %v", err)
+		}
+		if cfg.Library[0].HomeSection.MobileSpotlightImage != "Primary" {
+			t.Fatalf("expected Primary, got %q", cfg.Library[0].HomeSection.MobileSpotlightImage)
+		}
+
+		// Reject mobile_spotlight_image when view_type != spotlight
+		badNonSpotlight := filepath.Join(t.TempDir(), "bad_non_spotlight.yaml")
+		if err := os.WriteFile(badNonSpotlight, []byte(`
+emby_server: http://127.0.0.1:8096
+library:
+  - name: 普通卡片
+    collection_type: mixed
+    source: {type: daily_picks, id: "today001"}
+    home_section:
+      view_type: cards
+      mobile_spotlight_image: Primary
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(badNonSpotlight); err == nil {
+			t.Fatal("expected error when mobile_spotlight_image used with non-spotlight view_type")
+		}
+
+		// Reject unsupported value
+		badVal := filepath.Join(t.TempDir(), "bad_val.yaml")
+		if err := os.WriteFile(badVal, []byte(`
+emby_server: http://127.0.0.1:8096
+library:
+  - name: 坏值
+    collection_type: mixed
+    source: {type: daily_picks, id: "today001"}
+    home_section:
+      view_type: spotlight
+      mobile_spotlight_image: Banner
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadConfig(badVal); err == nil {
+			t.Fatal("expected error for invalid mobile_spotlight_image value")
+		}
+	})
+
+	t.Run("isMobilePortraitRequest classification", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			url      string
+			ua       string
+			auth     string
+			stdAuth  string
+			client   string
+			device   string
+			secChMob string
+			want     bool
+		}{
+			{"iphone safari", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", "", "", "", "", "", true},
+			{"android mobile chrome", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36", "", "", "", "", "", true},
+			{"emby for ios iphone", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Emby/2.2.30", `Emby Client="Emby for iOS", Device="iPhone 16 Pro", DeviceId="abc"`, "", "", "", "", true},
+			{"url-encoded MediaBrowser auth iphone", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Emby/2.2.30", "", `MediaBrowser Client="Emby%20for%20iOS", Device="My%20Phone"`, "", "", "", true},
+			{"unicode dotted I before Client does not panic", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Emby/2.2.30", `MediaBrowser Device="İstanbul Phone", Client="Emby for iOS"`, "", "", "", "", true},
+			{"emby for android phone", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Dalvik/2.1.0", "", "", "Emby for Android", "Xiaomi 15", "", true},
+			{"explicit mobile displayMode", "/emby/Users/u/HomeSections?displayMode=mobile", "CustomClient/1.0", "", "", "", "", "", true},
+			{"sec-ch-ua-mobile reduced UA", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Mozilla/5.0 (Linux; Android 10; K) Chrome/130.0.0.0 Safari/537.36", "", "", "", "", "?1", true},
+			{"macbook desktop", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", "", "", "Emby Web", "Chrome macOS", "", false},
+			{"ipad safari", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", "", "", "", "", "", false},
+			{"ipad with explicit displayMode=mobile stays landscape", "/emby/Users/u/HomeSections?displayMode=mobile", "Emby/2.2.59", `Emby Client="Emby for iOS", Device="iPad"`, "", "", "", "", false},
+			{"android tablet sm-x excluded", "/emby/Users/u/HomeSections?displayMode=mobile", "Dalvik/2.1.0", "", "", "Emby for Android", "SM-X710", "", false},
+			{"huawei matepad excluded", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Dalvik/2.1.0", "", "", "Emby for Android", "MatePad Pro", "", false},
+			{"url-encoded Apple TV excluded", "/emby/Users/u/HomeSections?displayMode=mobile,desktop", "Emby/2.2", "", `MediaBrowser Client="Emby%20for%20iOS", Device="Apple%20TV"`, "", "", "", false},
+			{"android tv displayMode=tv", "/emby/Users/u/HomeSections?displayMode=tv", "Dalvik/2.1.0", "", "", "Emby for Android", "HN55DNTA", "", false},
+			{"apple tv displayMode=tv", "/emby/Users/u/HomeSections?displayMode=tv", "Emby/2.2", `Emby Client="Emby for iOS", Device="Apple TV"`, "", "", "", "", false},
+		}
+		for _, tc := range cases {
+			req := httptest.NewRequest("GET", tc.url, nil)
+			if tc.ua != "" {
+				req.Header.Set("User-Agent", tc.ua)
+			}
+			if tc.auth != "" {
+				req.Header.Set("X-Emby-Authorization", tc.auth)
+			}
+			if tc.stdAuth != "" {
+				req.Header.Set("Authorization", tc.stdAuth)
+			}
+			if tc.client != "" {
+				req.Header.Set("X-Emby-Client", tc.client)
+			}
+			if tc.device != "" {
+				req.Header.Set("X-Emby-Device-Name", tc.device)
+			}
+			if tc.secChMob != "" {
+				req.Header.Set("Sec-CH-UA-Mobile", tc.secChMob)
+			}
+			if got := isMobilePortraitRequest(req); got != tc.want {
+				t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("end-to-end HomeSections and section items rewrite", func(t *testing.T) {
+		dailyPicksCacheMu.Lock()
+		dailyPicksCache = map[string]dailyPicksCacheEntry{}
+		dailyPicksCacheMu.Unlock()
+
+		spotLib := Library{
+			Name:           "为你推荐",
+			CollectionType: collectionMixed,
+			Source:         LibrarySource{Type: sourceDailyPicks, ID: "today001"},
+			HomeSection: &HomeSectionConfig{
+				Title:                "为你推荐",
+				ViewType:             "spotlight",
+				Position:             homePosTop,
+				MobileSpotlightImage: "Primary",
+			},
+		}
+		testLibraries(t, spotLib)
+		config.EmbyApiKey = "test-api-key"
+		spotID := HashNameToID(spotLib.Name)
+
+		itemsJSON := `{
+			"Items": [
+				{
+					"Id": "101",
+					"Name": "罗马假日",
+					"Type": "Movie",
+					"PrimaryImageAspectRatio": 0.6667,
+					"ImageTags": {"Primary": "p101", "Logo": "l101", "Thumb": "t101"},
+					"BackdropImageTags": ["b101"]
+				},
+				{
+					"Id": "102",
+					"Name": "无竖版海报影片",
+					"Type": "Movie",
+					"ImageTags": {"Thumb": "t102"},
+					"BackdropImageTags": ["b102"]
+				},
+				{
+					"Id": "103",
+					"Name": "横图主图条目",
+					"Type": "Video",
+					"PrimaryImageAspectRatio": 1.7778,
+					"ImageTags": {"Primary": "p103", "Thumb": "t103"},
+					"BackdropImageTags": ["b103"]
+				},
+				{
+					"Id": "104",
+					"Name": "第1集",
+					"Type": "Episode",
+					"SeriesPrimaryImageTag": "sp104",
+					"ParentBackdropImageTags": ["pb104"],
+					"ParentBackdropItemId": "s104",
+					"ParentThumbImageTag": "pt104",
+					"ParentThumbItemId": "s104"
+				}
+			],
+			"TotalRecordCount": 4
+		}`
+
+		var seenEnableImgTypes, seenFields string
+		p := testProxy(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/emby/Users/userA/HomeSections":
+				io.WriteString(w, `[{"Id":"smalllibrarytiles","Name":"我的媒体","SectionType":"userviews","ServerId":"srv410"}]`)
+			case r.URL.Path == "/emby/Users/userA/Sections/latestmedia_"+spotID+"_mobile/Items":
+				// Simulate Emby 4.10 returning HTTP 400 on non-numeric synthetic section ID
+				w.WriteHeader(http.StatusBadRequest)
+			case r.URL.Path == "/emby/Users/userA/Sections/latestmedia_"+spotID+"/Items":
+				w.WriteHeader(http.StatusInternalServerError)
+			case r.URL.Path == "/emby/DailyPicks/UserPicks":
+				io.WriteString(w, `{"RuleId":"today001","ItemIds":["101","102","103","104"]}`)
+			case r.URL.Path == "/emby/Users/userA/Items":
+				seenEnableImgTypes = r.URL.Query().Get("EnableImageTypes")
+				seenFields = r.URL.Query().Get("Fields")
+				io.WriteString(w, itemsJSON)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		// 1. Mobile HomeSections receives _mobile section ID
+		reqHS := httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?displayMode=mobile,desktop", nil)
+		reqHS.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148 Safari/604.1")
+		recHS := httptest.NewRecorder()
+		p.ServeHTTP(recHS, reqHS)
+		var sections []struct{ Id string }
+		if err := json.Unmarshal(recHS.Body.Bytes(), &sections); err != nil {
+			t.Fatal(err)
+		}
+		if len(sections) < 1 || sections[0].Id != "latestmedia_"+spotID+"_mobile" {
+			t.Fatalf("expected _mobile spotlight section id on iPhone, got %+v", sections)
+		}
+
+		// 2. Android TV (unified Emby for Android, displayMode=tv) gets standard section ID,
+		//    and subsequent /Sections/latestmedia_<id>/Items (without displayMode) MUST NOT strip backdrops.
+		reqTVHS := httptest.NewRequest("GET", "/emby/Users/userA/HomeSections?displayMode=tv", nil)
+		reqTVHS.Header.Set("X-Emby-Client", "Emby for Android")
+		reqTVHS.Header.Set("X-Emby-Device-Name", "HN55DNTA")
+		recTVHS := httptest.NewRecorder()
+		p.ServeHTTP(recTVHS, reqTVHS)
+		var tvSections []struct{ Id string }
+		if err := json.Unmarshal(recTVHS.Body.Bytes(), &tvSections); err != nil {
+			t.Fatal(err)
+		}
+		if len(tvSections) < 1 || tvSections[0].Id != "latestmedia_"+spotID {
+			t.Fatalf("expected standard spotlight section id on TV, got %+v", tvSections)
+		}
+		reqTVItems := httptest.NewRequest("GET", "/emby/Users/userA/Sections/latestmedia_"+spotID+"/Items?Limit=8", nil)
+		reqTVItems.Header.Set("X-Emby-Client", "Emby for Android")
+		reqTVItems.Header.Set("X-Emby-Device-Name", "HN55DNTA")
+		recTVItems := httptest.NewRecorder()
+		p.ServeHTTP(recTVItems, reqTVItems)
+		var tvOut struct {
+			Items []struct {
+				Id                string
+				ImageTags         map[string]string
+				BackdropImageTags []string
+			}
+		}
+		if err := json.Unmarshal(recTVItems.Body.Bytes(), &tvOut); err != nil {
+			t.Fatal(err)
+		}
+		if tvOut.Items[0].ImageTags["Thumb"] != "t101" || len(tvOut.Items[0].BackdropImageTags) != 1 {
+			t.Fatalf("TV spotlight items must keep Backdrop & Thumb untouched: %+v", tvOut.Items[0])
+		}
+
+		// 3. Mobile _mobile section items (even when upstream returns 400 and client omitted Primary/PrimaryImageAspectRatio):
+		//    ensures Primary & PrimaryImageAspectRatio requested upstream, strips Backdrop/Thumb on 101 & 104,
+		//    and preserves fallback Backdrop/Thumb on 102 & 103.
+		recMob := httptest.NewRecorder()
+		p.ServeHTTP(recMob, httptest.NewRequest("GET", "/emby/Users/userA/Sections/latestmedia_"+spotID+"_mobile/Items?Limit=8&EnableImageTypes=Backdrop,Thumb,Logo&Fields=Genres", nil))
+		if recMob.Code != 200 {
+			t.Fatalf("expected HTTP 200 on mobile section items (upstream 400), got %d", recMob.Code)
+		}
+		if !strings.Contains(seenEnableImgTypes, "Primary") || !strings.Contains(seenFields, "PrimaryImageAspectRatio") {
+			t.Fatalf("expected upstream query to ensure Primary and PrimaryImageAspectRatio, got EnableImageTypes=%q Fields=%q", seenEnableImgTypes, seenFields)
+		}
+		var mobOut struct {
+			Items []struct {
+				Id                      string
+				ImageTags               map[string]string
+				BackdropImageTags       []string
+				ParentBackdropImageTags []string
+				ParentThumbImageTag     string
+				SeriesPrimaryImageTag   string
+			}
+		}
+		if err := json.Unmarshal(recMob.Body.Bytes(), &mobOut); err != nil {
+			t.Fatal(err)
+		}
+		if len(mobOut.Items) != 4 {
+			t.Fatalf("expected 4 items, got %d", len(mobOut.Items))
+		}
+		if mobOut.Items[0].ImageTags["Primary"] != "p101" || mobOut.Items[0].ImageTags["Logo"] != "l101" ||
+			mobOut.Items[0].ImageTags["Thumb"] != "" || len(mobOut.Items[0].BackdropImageTags) != 0 {
+			t.Fatalf("item 101 not rewritten for mobile portrait spotlight: %+v", mobOut.Items[0])
+		}
+		if mobOut.Items[1].ImageTags["Thumb"] != "t102" || len(mobOut.Items[1].BackdropImageTags) != 1 {
+			t.Fatalf("item 102 without Primary should keep fallback Backdrop/Thumb: %+v", mobOut.Items[1])
+		}
+		if mobOut.Items[2].ImageTags["Thumb"] != "t103" || len(mobOut.Items[2].BackdropImageTags) != 1 {
+			t.Fatalf("item 103 with landscape Primary should keep Backdrop/Thumb: %+v", mobOut.Items[2])
+		}
+		if mobOut.Items[3].SeriesPrimaryImageTag != "sp104" || len(mobOut.Items[3].ParentBackdropImageTags) != 0 || mobOut.Items[3].ParentThumbImageTag != "" {
+			t.Fatalf("episode 104 with SeriesPrimaryImageTag should strip parent backdrop/thumb: %+v", mobOut.Items[3])
+		}
+	})
+}
